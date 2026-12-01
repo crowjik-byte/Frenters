@@ -49,6 +49,21 @@ Choose how many participants. Each slot is one of:
 Then assign a model to every participant. With no generated slots, the sweep
 is skipped.
 
+## Reasoning and web search
+
+**Reasoning** is set per participant (when you assign models, or later under
+*Models and reasoning*): Provider default, Low, Medium or High. "Provider
+default" differs by provider: Claude doesn't think unless asked; GPT-5 and
+Gemini reason by default; DeepSeek's reasoner always reasons and its chat model
+never does.
+
+**Web search** happens only when you tick *Let them search the web this turn*
+before sending. It gives that one reply its provider's own search tool (Claude
+web search, OpenAI web search, Google Search grounding); the model decides
+whether to use it. DeepSeek has none. Sources appear under the reply, for you
+only. Anthropic web search must be enabled for your organization in the
+Anthropic Console.
+
 ## Frame and rules
 
 Bare by default. A participant is sent its persona (empty for a model as
@@ -66,14 +81,20 @@ Here is how the conversation has developed so far:
 Respond to the latest message.
 ```
 
-Everything else is a **rule** you write in the app: in a dialogue's *Frame
-and rules* panel, or in *Library → Rules* for reuse. A rule goes in the system
+Everything else is a **rule** you write in the app: in a dialogue's *Frame,
+rules and length* panel, or in *Library → Rules* for reuse. A rule goes in the system
 prompt or at the end of the message, applies to every participant or one
 named one (including the Observer and Summarizer), and can use `{name}`,
-`{participants}` and `{question}`. A dialogue keeps its own copy of its rules.
+`{participants}`, `{question}` and `{date}` (today). A dialogue keeps its own
+copy of its rules. A rule like `Today is {date}.` stops models reasoning as if
+it were still their training cutoff.
 
 Each agent turn stores exactly what it was sent; open *What X saw* under the
 turn. The Observer's and Summarizer's instructions are editable per dialogue.
+
+**Reply length.** No limit by default: each model can write up to its own
+maximum. In the same panel you can turn on a per-reply token limit for the
+dialogue. A reply that hits the limit is marked as cut off.
 
 The wording of the rules used before the bare baseline is in the project doc
 `dialogue-tool-rule-texts.md`.

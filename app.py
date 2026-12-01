@@ -162,6 +162,21 @@ def render_model_sidebar():
 
 INHERIT_MODEL = "(dialogue model)"
 
+REASONING_OPTIONS = [None, "low", "medium", "high"]
+REASONING_LABELS = {None: "Provider default", "low": "Low", "medium": "Medium",
+                    "high": "High"}
+REASONING_HELP = ("How much the model reasons before answering. Provider default "
+                  "differs: Claude doesn't think unless asked; GPT-5 and Gemini "
+                  "reason by default; DeepSeek's reasoner always does and its chat "
+                  "model never does.")
+
+
+def reasoning_select(label, key, current=None):
+    return st.selectbox(label, REASONING_OPTIONS,
+                        index=REASONING_OPTIONS.index(current)
+                        if current in REASONING_OPTIONS else 0,
+                        format_func=REASONING_LABELS.get, key=key, help=REASONING_HELP)
+
 
 def agent_model_select(label, key, current=None, allow_inherit=True):
     """Per-agent model choice. Returns a model string, or None meaning
@@ -322,10 +337,30 @@ def render_transcript(turns, agents):
             if t.get("addressee"):
                 header += f" → {t['addressee']}"
             st.markdown(f"**{header}**")
+            ctx0 = t.get("context") or {}
             if is_agent and t.get("model"):
-                st.caption(engine.model_label(t["model"]))
+                tags = [engine.model_label(t["model"])]
+                if ctx0.get("reasoning"):
+                    tags.append(f"reasoning: {ctx0['reasoning']}")
+                if ctx0.get("search"):
+                    tags.append(f"web search: {len(ctx0.get('sources') or [])} source(s)")
+                st.caption(" · ".join(tags))
+            for note in ctx0.get("notes") or []:
+                st.caption(f"ℹ️ {note}")
+            if (t.get("context") or {}).get("truncated"):
+                lim = t["context"].get("max_tokens")
+                st.warning("Cut off at the length limit"
+                           + (f" ({lim:,} tokens)" if lim else " (the model's maximum)")
+                           + ". Raise or remove it under Frame, rules and length, "
+                             "then ask again.")
             st.markdown(t["body"])
             ctx = t.get("context")
+            if ctx and ctx.get("sources"):
+                with st.expander(f"Sources ({len(ctx['sources'])})"):
+                    for src in ctx["sources"]:
+                        st.markdown(f"- [{src.get('title') or src['url']}]({src['url']})")
+                    st.caption("Shown to you only. Other participants see the reply "
+                               "text, not this list.")
             if ctx:
                 with st.expander(f"What {t['speaker']} saw"):
                     st.caption("Rules applied: " + (", ".join(ctx.get("rules") or [])
@@ -765,12 +800,17 @@ def _final_step(db, participant, question, slots, slate, library, sweep=None, ch
         rows.append(("+", a, a["name"]))
 
     models, _ = all_models()
-    chosen = []
+    chosen, thinking = [], []
     for j, (letter, agent, label) in enumerate(rows):
         default = models[j % len(models)] if (agent is None and models) else None
-        m = agent_model_select(label, f"final_model_{j}",
-                               current=default or dialogue_model(), allow_inherit=False)
+        c1, c2 = st.columns([3, 1])
+        with c1:
+            m = agent_model_select(label, f"final_model_{j}",
+                                   current=default or dialogue_model(), allow_inherit=False)
+        with c2:
+            rz = reasoning_select("Reasoning", f"final_reason_{j}")
         chosen.append(m)
+        thinking.append(rz)
 
     st.divider()
     title = st.text_input("Title", value=question[:60], key=_gkey("new_title"))
@@ -781,13 +821,15 @@ def _final_step(db, participant, question, slots, slate, library, sweep=None, ch
 
     if st.button("Start dialogue", type="primary", disabled=not (question.strip() and rows)):
         roster, used = [], set()
-        for (letter, agent, _), m in zip(rows, chosen):
+        for (letter, agent, _), m, rz in zip(rows, chosen, thinking):
             if agent is None:
                 agent = engine.model_as_itself(
                     m, name=f"Participant_{letter}" if anonymous else None,
                     anonymous=anonymous)
             else:
                 agent = dict(agent, model=m)
+            if rz:
+                agent["reasoning"] = rz
             base, k = agent["name"], 2
             while agent["name"] in used:
                 agent["name"] = f"{base}_{k}"
@@ -913,6 +955,15 @@ def page_dialogue(db, dialogue_id, speaker_name, participant_id=None, can_share=
     body = c2.text_area("Your turn", key=_gkey("compose"), height=120,
                         placeholder="Ask, push back, add your own view, redirect…")
 
+    target_preview = engine.find_agent(agents, addressee)
+    can_search = bool(target_preview) and target_preview["kind"] == "perspective"
+    search = st.checkbox(
+        "Let them search the web this turn", key=_gkey("search"),
+        disabled=not can_search,
+        help="Gives this one reply its provider's own web search tool; the model "
+             "decides whether to use it. Off again after you send. Not available "
+             "for the Observer or Summarizer, or for DeepSeek.")
+
     c1, c2, c3 = st.columns([1, 1, 2])
 
     if c1.button("Send", type="primary", disabled=not body.strip()):
@@ -934,18 +985,22 @@ def page_dialogue(db, dialogue_id, speaker_name, participant_id=None, can_share=
                     with st.spinner(f"{target['name']} is reading the exchange…"):
                         reply, ctx = engine.run_observer_turn(
                             target, d["question"], all_turns, humans=humans,
-                            agents=agents, model=dm, settings=settings)
+                            agents=agents, model=target.get("model") or dm,
+                            settings=settings, reasoning=target.get("reasoning"))
                 elif target["kind"] == "utility" and target["name"] == engine.DEFAULT_SUMMARIZER_NAME:
                     with st.spinner("Summarizing…"):
                         reply, ctx = engine.run_summarizer_turn(
                             target, d["question"], all_turns, humans=humans,
-                            agents=agents, model=dm, settings=settings)
+                            agents=agents, model=target.get("model") or dm,
+                            settings=settings, reasoning=target.get("reasoning"))
                 else:
-                    with st.spinner(f"{target['name']} is thinking…"):
+                    with st.spinner(f"{target['name']} is "
+                                    f"{'searching and ' if search else ''}thinking…"):
                         reply, ctx = engine.run_agent_turn(
                             target, agents, d["question"], all_turns, humans=humans,
                             model=target.get("model") or dm, settings=settings,
-                            reference_material=(d.get("reference") or {}).get("text"))
+                            reference_material=(d.get("reference") or {}).get("text"),
+                            reasoning=target.get("reasoning"), search=search)
                 db.append_turn(dialogue_id, target["name"], reply,
                                model=ctx["model"], context=ctx)
             except Exception as e:
@@ -954,6 +1009,7 @@ def page_dialogue(db, dialogue_id, speaker_name, participant_id=None, can_share=
                 st.session_state["turn_error"] = f"{target['name']} failed to respond: {e}"
 
         _bump("compose")
+        _bump("search")
         st.rerun()
 
     if c2.button("Refresh"):
@@ -968,7 +1024,8 @@ def page_dialogue(db, dialogue_id, speaker_name, participant_id=None, can_share=
                               or engine.default_summarizer())
                 summary, ctx = engine.run_summarizer_turn(
                     summarizer, d["question"], all_turns, humans=humans, agents=agents,
-                    model=dialogue_model(),
+                    model=summarizer.get("model") or dialogue_model(),
+                    reasoning=summarizer.get("reasoning"),
                     settings=d.get("settings") or engine.default_settings())
                 db.append_turn(dialogue_id, engine.DEFAULT_SUMMARIZER_NAME, summary,
                                model=ctx["model"], context=ctx)
@@ -978,21 +1035,28 @@ def page_dialogue(db, dialogue_id, speaker_name, participant_id=None, can_share=
 
     # --- per-agent models ---
     if can_share:
-        with st.expander("Models"):
-            st.caption("Which model each perspective speaks with. Takes effect on "
-                       "its next turn; earlier turns keep the model that wrote them.")
+        with st.expander("Models and reasoning"):
+            st.caption("Which model each participant speaks with, and how much it "
+                       "reasons. Takes effect on its next turn; earlier turns keep "
+                       "what produced them.")
             changed = False
             new_agents = []
             for a in agents:
-                if a["kind"] != "perspective":
-                    new_agents.append(a)
-                    continue
-                m = agent_model_select(a["name"], f"agent_model_{dialogue_id}_{a['name']}",
-                                       current=a.get("model"))
-                if m != a.get("model"):
+                c1, c2 = st.columns([3, 1])
+                with c1:
+                    m = agent_model_select(a["name"], f"agent_model_{dialogue_id}_{a['name']}",
+                                           current=a.get("model"))
+                with c2:
+                    rz = reasoning_select("Reasoning", f"agent_reason_{dialogue_id}_{a['name']}",
+                                          current=a.get("reasoning"))
+                if m != a.get("model") or rz != a.get("reasoning"):
                     changed = True
-                new_agents.append(dict(a, model=m) if m else
-                                  {k: v for k, v in a.items() if k != "model"})
+                upd = {k: v for k, v in a.items() if k not in ("model", "reasoning")}
+                if m:
+                    upd["model"] = m
+                if rz:
+                    upd["reasoning"] = rz
+                new_agents.append(upd)
             if changed and st.button("Save model assignments"):
                 db.update_dialogue(dialogue_id, agents=new_agents)
                 st.rerun()
@@ -1152,7 +1216,7 @@ def render_setup(db, d, participant_id):
     settings = d.get("settings") or engine.default_settings()
     rules = settings.get("rules") or []
     on = [r["name"] for r in rules if r.get("on", True)]
-    label = "Frame and rules" + (f" ({len(on)} on)" if on else " (bare)")
+    label = "Frame, rules and length" + (f" ({len(on)} rules on)" if on else " (bare)")
     with st.expander(label):
         g = _gkey(f"setup_{did}")
         st.caption("Each participant receives its own persona (empty for a model as "
@@ -1163,8 +1227,8 @@ def render_setup(db, d, participant_id):
             "Frame", settings.get("frame") or engine.DEFAULT_FRAME, height=180,
             key=f"{g}_frame",
             help="{question} and {transcript} are filled in. Rules and the frame "
-                 "can also use {name} (the participant receiving it) and "
-                 "{participants} (everyone else present).")
+                 "can also use {name} (the participant receiving it), "
+                 "{participants} (everyone else present) and {date} (today).")
 
         scopes = [engine.EVERYONE] + [a["name"] for a in agents]
         edited = []
@@ -1191,12 +1255,29 @@ def render_setup(db, d, participant_id):
                     edited.append({"name": r["name"], "text": r_text, "position": r_pos,
                                    "scope": r_scope, "on": r_on})
 
+        st.markdown("**Reply length**")
+        cur_max = settings.get("max_tokens")
+        c1, c2 = st.columns([1, 2])
+        limited = c1.checkbox("Limit reply length", value=cur_max is not None,
+                              key=f"{g}_limited")
+        max_tok = None
+        if limited:
+            max_tok = int(c2.number_input(
+                "Max tokens per reply", 256, 64000, int(cur_max or 4000), step=500,
+                key=f"{g}_maxtok",
+                help="A hard ceiling: a reply that hits it is cut off mid-sentence "
+                     "and marked as cut off. For OpenAI and Google reasoning "
+                     "models it's raised to at least 16,000, because their hidden "
+                     "reasoning counts against it. Off means each model's own "
+                     "maximum."))
+
         def save(new_rules):
-            db.update_dialogue(did, settings={"frame": frame, "rules": new_rules})
+            db.update_dialogue(did, settings={"frame": frame, "rules": new_rules,
+                                              "max_tokens": max_tok})
             _bump(f"setup_{did}")
             st.rerun()
 
-        if st.button("Save frame and rules", type="primary", key=f"{g}_save"):
+        if st.button("Save", type="primary", key=f"{g}_save"):
             save(edited)
 
         st.markdown("**Add a rule**")
@@ -1281,7 +1362,7 @@ def page_library(db, participant):
 
 
 def page_rules(db, participant):
-    st.caption("Rules you can add to any dialogue from its Frame and rules panel. "
+    st.caption("Rules you can add to any dialogue from its “Frame, rules and length” panel. "
                "A dialogue keeps its own copy, so editing a rule here doesn't "
                "change dialogues that already use it.")
     g = _gkey("rulelib")
@@ -1306,7 +1387,7 @@ def page_rules(db, participant):
     st.markdown("**New rule**")
     name = st.text_input("Name", key=f"{g}_new_n")
     text = st.text_area("Text", key=f"{g}_new_t", height=120,
-                        help="Can use {name}, {participants} and {question}.")
+                        help="Can use {name}, {participants}, {question} and {date}.")
     where = st.selectbox("Where", list(engine.RULE_POSITIONS),
                          format_func=engine.RULE_POSITIONS.get, key=f"{g}_new_p")
     if st.button("Save rule", disabled=not (name.strip() and text.strip())):

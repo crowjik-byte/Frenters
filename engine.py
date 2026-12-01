@@ -19,6 +19,7 @@ speaker type.
 
 import json
 import os
+import re
 
 
 # ---------------------------------------------------------------------------
@@ -105,6 +106,10 @@ PROVIDERS = {
 # entirely on thinking, leaving an empty reply. Raise the ceiling for those
 # providers; you pay only for tokens actually used, so headroom is cheap.
 REASONING_MIN_TOKENS = 16000
+
+# "No limit" for Anthropic, which requires some value. Lowered automatically
+# to a model's real ceiling if it is smaller.
+ANTHROPIC_NO_LIMIT = 64000
 
 
 def split_model(model):
@@ -198,65 +203,293 @@ def call_model_with_meta(model, system_prompt, user_message,
     """
     Same as call_model, but also reports whether the response was cut off by
     hitting max_tokens. Every provider says so directly (stop_reason /
-    finish_reason), so this reads that rather than guessing from length.
+    finish_reason / status), so this reads that rather than guessing.
 
     Returns (text, truncated).
     """
+    r = call_model_full(model, system_prompt, user_message, max_tokens=max_tokens,
+                        effort=effort)
+    return r["text"], r["truncated"]
+
+
+# ---------------------------------------------------------------------------
+# REASONING AND SEARCH
+#
+# `reasoning`: None means the provider's own default -- which differs:
+# Claude 4.x doesn't think unless asked, GPT-5 and Gemini 2.5+ reason by
+# default, DeepSeek's reasoner always does and its chat model never does.
+# "low" | "medium" | "high" asks for that much, in each provider's terms.
+#
+# `search`: give the model its provider's own web search tool for this
+# call. The model still decides whether to use it. DeepSeek has none.
+# Search through different providers is not the same instrument -- the
+# indexes and the way results are fed back differ.
+# ---------------------------------------------------------------------------
+
+REASONING_LEVELS = ("low", "medium", "high")
+
+# Older Claude models that predate adaptive thinking take a token budget.
+_ANTHROPIC_THINKING_BUDGET = {"low": 4000, "medium": 12000, "high": 32000}
+
+
+def call_model_full(model, system_prompt, user_message, max_tokens=DEFAULT_TURN_MAX_TOKENS,
+                    effort=None, reasoning=None, search=False):
+    """
+    The full call. Returns {"text", "truncated", "sources": [{"title","url"}],
+    "notes": [str]}. `notes` records anything that didn't go as asked --
+    a reasoning setting the model refused, a search the provider can't do.
+    """
+    if reasoning is not None and reasoning not in REASONING_LEVELS:
+        raise ValueError(f"reasoning must be one of {REASONING_LEVELS}, got {reasoning!r}")
     provider, model_id = split_model(model)
     if provider == "anthropic":
-        return _call_anthropic(model_id, system_prompt, user_message, max_tokens, effort)
-    return _call_openai_compatible(provider, model_id, system_prompt, user_message,
-                                   max_tokens)
+        return _call_anthropic(model_id, system_prompt, user_message, max_tokens, effort,
+                               reasoning, search)
+    if provider == "openai":
+        return _call_openai_responses(model_id, system_prompt, user_message, max_tokens,
+                                      reasoning, search)
+    if provider == "google" and search:
+        return _call_google_native(model_id, system_prompt, user_message, max_tokens,
+                                   reasoning)
+    r = _call_openai_compatible(provider, model_id, system_prompt, user_message,
+                                max_tokens, reasoning)
+    if search:
+        r["notes"].append(f"{PROVIDERS[provider]['label']} has no built-in web search; "
+                          f"answered without searching.")
+    return r
 
 
-def _call_anthropic(model, system_prompt, user_message, max_tokens, effort):
+def _result(text, truncated, sources=None, notes=None):
+    seen, uniq = set(), []
+    for src in sources or []:
+        if src.get("url") and src["url"] not in seen:
+            seen.add(src["url"])
+            uniq.append(src)
+    return {"text": text, "truncated": truncated, "sources": uniq, "notes": notes or []}
+
+
+def _call_anthropic(model, system_prompt, user_message, max_tokens, effort,
+                    reasoning=None, search=False):
     client = get_client("anthropic")
+    notes = []
 
-    kwargs = {}
+    base = {}
     if effort is not None:
         if effort not in EFFORT_LEVELS:
             raise ValueError(f"effort must be one of {EFFORT_LEVELS}, got {effort!r}")
-        kwargs["output_config"] = {"effort": effort}
+        base["output_config"] = {"effort": effort}
     if system_prompt:
-        kwargs["system"] = system_prompt
+        base["system"] = system_prompt
+    if search:
+        base["tools"] = [{"type": "web_search_20250305", "name": "web_search",
+                          "max_uses": 5}]
 
-    response = client.messages.create(
-        model=model,
-        max_tokens=max_tokens,
-        messages=[{"role": "user", "content": user_message}],
-        **kwargs,
-    )
+    # Thinking: adaptive with an effort level on current models; a token
+    # budget on older ones, which reject "adaptive". Tried in that order.
+    thinking_modes = [None]
+    if reasoning:
+        thinking_modes = ["adaptive", "budget"]
 
-    # Don't assume content[0] is the text block -- models with extended or
-    # adaptive thinking can return a ThinkingBlock first, which has no .text.
-    text = None
-    for block in response.content:
-        if getattr(block, "type", None) == "text":
-            text = block.text
+    # max_tokens=None means "no limit of ours". Anthropic requires a value,
+    # so ask for a large one and, if this model's ceiling is lower, retry at
+    # the ceiling the error names. Streaming, because the SDK refuses a
+    # non-streamed request whose max_tokens implies a long generation.
+    budget = max_tokens if max_tokens is not None else ANTHROPIC_NO_LIMIT
+
+    response, last_err = None, None
+    for mode in thinking_modes:
+        kwargs = dict(base)
+        b = budget
+        if mode == "adaptive":
+            kwargs["thinking"] = {"type": "adaptive"}
+            kwargs["output_config"] = {"effort": reasoning}
+        elif mode == "budget":
+            tb = _ANTHROPIC_THINKING_BUDGET[reasoning]
+            kwargs["thinking"] = {"type": "enabled", "budget_tokens": tb}
+            kwargs.pop("output_config", None)
+            b = max(b, tb + 4000)
+        messages = [{"role": "user", "content": user_message}]
+        try:
+            response = _anthropic_stream(client, model, b, messages, kwargs,
+                                         no_limit=max_tokens is None)
+            blocks = list(response.content)
+            # A long search turn can pause; hand back what it has so far to
+            # continue, and keep every block across the pieces.
+            for _ in range(3):
+                if getattr(response, "stop_reason", None) != "pause_turn":
+                    break
+                messages = [{"role": "user", "content": user_message},
+                            {"role": "assistant", "content": blocks}]
+                response = _anthropic_stream(client, model, b, messages, kwargs,
+                                             no_limit=max_tokens is None)
+                blocks += list(response.content)
+            if mode == "budget":
+                notes.append("This model predates adaptive thinking; used a "
+                             f"{_ANTHROPIC_THINKING_BUDGET[reasoning]:,}-token thinking budget.")
             break
+        except Exception as err:
+            last_err = err
+            if mode == "adaptive" and ("adaptive" in str(err) or "effort" in str(err)):
+                continue
+            raise
+    if response is None:
+        raise last_err
 
-    if text is None:
-        block_types = [getattr(b, "type", None) for b in response.content]
+    # Join every text block: with search on, the answer arrives in several
+    # text blocks between tool calls. Thinking blocks have no .text.
+    texts, sources = [], []
+    for block in blocks:
+        btype = getattr(block, "type", None)
+        if btype == "text":
+            texts.append(block.text)
+            for c in getattr(block, "citations", None) or []:
+                sources.append({"title": getattr(c, "title", None) or "",
+                                "url": getattr(c, "url", None)})
+        elif btype == "web_search_tool_result":
+            content = getattr(block, "content", None)
+            if isinstance(content, list):
+                for item in content:
+                    sources.append({"title": getattr(item, "title", "") or "",
+                                    "url": getattr(item, "url", None)})
+    text = "".join(texts).strip()
+
+    if not text:
+        block_types = [getattr(b, "type", None) for b in blocks]
         if block_types and all(t == "thinking" for t in block_types):
             raise RuntimeError(
-                f"{model} spent the entire max_tokens budget ({max_tokens}) "
+                f"{model} spent the entire max_tokens budget ({budget}) "
                 f"thinking and never produced an answer. Thinking tokens count "
-                f"against the same ceiling as the answer itself -- raise "
-                f"max_tokens to give it room to finish thinking and still reply."
+                f"against the same ceiling as the answer itself -- raise or "
+                f"remove the length limit."
             )
         raise RuntimeError(
             f"No text content block in the response -- got types: {block_types}"
         )
 
     truncated = getattr(response, "stop_reason", None) == "max_tokens"
-    return text, truncated
+    return _result(text, truncated, sources, notes)
 
 
-def _call_openai_compatible(provider, model, system_prompt, user_message, max_tokens):
+def _anthropic_stream(client, model, budget, messages, kwargs, no_limit):
+    for _ in range(3):
+        try:
+            with client.messages.stream(model=model, max_tokens=budget,
+                                        messages=messages, **kwargs) as stream:
+                return stream.get_final_message()
+        except Exception as err:
+            msg = str(err)
+            m = re.search(r"> ?(\d+), which is the maximum", msg)
+            if no_limit and m and int(m.group(1)) < budget:
+                budget = int(m.group(1))
+                continue
+            if no_limit and "max_tokens" in msg and budget > 8192:
+                budget = 32000 if budget > 32000 else 8192
+                continue
+            raise
+    raise RuntimeError("Could not find a max_tokens value this model accepts.")
+
+
+def _call_openai_responses(model, system_prompt, user_message, max_tokens,
+                           reasoning=None, search=False):
+    """OpenAI through the Responses API, which is where its reasoning
+    control and web search tool live."""
+    client = get_client("openai")
+    notes = []
+    kwargs = {"model": model, "input": user_message}
+    if system_prompt:
+        kwargs["instructions"] = system_prompt
+    if max_tokens is not None:
+        kwargs["max_output_tokens"] = max(max_tokens, REASONING_MIN_TOKENS)
+    if reasoning:
+        kwargs["reasoning"] = {"effort": reasoning}
+    if search:
+        kwargs["tools"] = [{"type": "web_search"}]
+
+    response = None
+    for _ in range(3):
+        try:
+            response = client.responses.create(**kwargs)
+            break
+        except Exception as err:
+            msg = str(err).lower()
+            if "reasoning" in kwargs and "reasoning" in msg:
+                kwargs.pop("reasoning")
+                notes.append(f"{model} doesn't take a reasoning setting; used its default.")
+                continue
+            if search and "web_search" in msg and kwargs["tools"][0]["type"] == "web_search":
+                kwargs["tools"] = [{"type": "web_search_preview"}]
+                continue
+            raise
+
+    text = (getattr(response, "output_text", None) or "").strip()
+    sources = []
+    for item in getattr(response, "output", None) or []:
+        for part in getattr(item, "content", None) or []:
+            for ann in getattr(part, "annotations", None) or []:
+                if getattr(ann, "type", None) == "url_citation":
+                    sources.append({"title": getattr(ann, "title", "") or "",
+                                    "url": getattr(ann, "url", None)})
+    details = getattr(response, "incomplete_details", None)
+    truncated = (getattr(response, "status", None) == "incomplete"
+                 and getattr(details, "reason", None) == "max_output_tokens")
+    if not text:
+        if truncated:
+            raise RuntimeError(
+                f"{model} used its whole token budget on hidden reasoning and "
+                f"returned no answer. Raise or remove the length limit.")
+        raise RuntimeError(f"{model} returned an empty reply "
+                           f"(status={getattr(response, 'status', None)!r}).")
+    return _result(text, truncated, sources, notes)
+
+
+def _call_google_native(model, system_prompt, user_message, max_tokens, reasoning=None):
+    """Gemini with Google Search grounding. Search isn't reachable through
+    the OpenAI-compatible endpoint, so this one path uses Google's own SDK.
+    The reasoning setting isn't applied here; the model's default is."""
+    from google import genai
+    from google.genai import types
+
+    client = genai.Client(api_key=provider_key("google"))
+    cfg = {"tools": [types.Tool(google_search=types.GoogleSearch())]}
+    if system_prompt:
+        cfg["system_instruction"] = system_prompt
+    if max_tokens is not None:
+        cfg["max_output_tokens"] = max(max_tokens, REASONING_MIN_TOKENS)
+    response = client.models.generate_content(
+        model=model, contents=user_message,
+        config=types.GenerateContentConfig(**cfg))
+
+    text = (response.text or "").strip()
+    cand = (response.candidates or [None])[0]
+    finish = str(getattr(cand, "finish_reason", "") or "")
+    truncated = "MAX_TOKENS" in finish
+    sources = []
+    meta = getattr(cand, "grounding_metadata", None)
+    for ch in getattr(meta, "grounding_chunks", None) or []:
+        web = getattr(ch, "web", None)
+        if web is not None:
+            sources.append({"title": getattr(web, "title", "") or "",
+                            "url": getattr(web, "uri", None)})
+    notes = (["Reasoning setting not applied on search turns for Gemini; "
+              "used the model's default."] if reasoning else [])
+    if not text:
+        raise RuntimeError(f"{model} returned an empty reply (finish_reason={finish}).")
+    return _result(text, truncated, sources, notes)
+
+
+def _call_openai_compatible(provider, model, system_prompt, user_message, max_tokens,
+                            reasoning=None):
     client = get_client(provider)
+    notes = []
+    # max_tokens=None means no limit of ours: leave the parameter out and
+    # the model's own maximum applies. DeepSeek is the exception -- left
+    # out, it defaults to a low ceiling -- so ask for its maximum instead.
     # DeepSeek's chat model caps output at 8K and rejects a larger request,
     # and it doesn't reason, so it needs no headroom. Its reasoner does.
-    if provider == "deepseek" and "reasoner" not in model:
+    if max_tokens is None:
+        budget = (None if provider != "deepseek"
+                  else 8192 if "reasoner" not in model else 64000)
+    elif provider == "deepseek" and "reasoner" not in model:
         budget = min(max_tokens, 8192)
     else:
         budget = max(max_tokens, REASONING_MIN_TOKENS)
@@ -266,13 +499,25 @@ def _call_openai_compatible(provider, model, system_prompt, user_message, max_to
         messages.append({"role": "system", "content": system_prompt})
     messages.append({"role": "user", "content": user_message})
 
-    # OpenAI's current models reject `max_tokens` and want
-    # `max_completion_tokens`; DeepSeek and Gemini's compatible endpoint
-    # take the older name.
-    limit = ({"max_completion_tokens": budget} if provider == "openai"
-             else {"max_tokens": budget})
+    kwargs = {"model": model, "messages": messages}
+    if budget is not None:
+        kwargs["max_tokens"] = budget
+    if reasoning:
+        if provider == "deepseek":
+            notes.append("DeepSeek has no reasoning setting: its reasoner always "
+                         "reasons and its chat model never does.")
+        else:
+            kwargs["reasoning_effort"] = reasoning
 
-    response = client.chat.completions.create(model=model, messages=messages, **limit)
+    try:
+        response = client.chat.completions.create(**kwargs)
+    except Exception as err:
+        if "reasoning_effort" in kwargs and "reason" in str(err).lower():
+            kwargs.pop("reasoning_effort")
+            notes.append(f"{model} doesn't take a reasoning setting; used its default.")
+            response = client.chat.completions.create(**kwargs)
+        else:
+            raise
 
     choice = response.choices[0]
     text = (choice.message.content or "").strip()
@@ -281,13 +526,12 @@ def _call_openai_compatible(provider, model, system_prompt, user_message, max_to
     if not text:
         if truncated:
             raise RuntimeError(
-                f"{model} used its whole token budget ({budget}) on hidden "
-                f"reasoning and returned no answer. Try again, or pick a "
-                f"non-reasoning model for this role."
+                f"{model} used its whole token budget ({budget or 'model maximum'}) on hidden "
+                f"reasoning and returned no answer. Raise or remove the length limit."
             )
         raise RuntimeError(f"{model} returned an empty reply "
                            f"(finish_reason={choice.finish_reason!r}).")
-    return text, truncated
+    return _result(text, truncated, [], notes)
 
 
 # ---------------------------------------------------------------------------
@@ -2064,13 +2308,15 @@ def never_engaged(turns, agents, humans=(), quote_ngram=DEFAULT_QUOTE_NGRAM):
 # person running the dialogue writes them back in. Their old wording is
 # kept in the project doc dialogue-tool-rule-texts.md.
 #
-# settings = {"frame": str, "rules": [rule, ...]}
+# settings = {"frame": str, "rules": [rule, ...], "max_tokens": int|None}
+# max_tokens is the reply-length ceiling for every turn in the dialogue;
+# None (the default) means no ceiling of ours, only the model's own.
 # rule     = {"name", "text", "position": "system"|"end",
 #             "scope": "*" (every perspective participant) | an agent name,
 #             "on": bool}
 #
 # Rule text may use {name} (the participant receiving it), {participants}
-# (everyone else present) and {question}. Plain substitution, not
+# (everyone else present), {question} and {date} (today, server time). Plain substitution, not
 # str.format, so stray braces in a rule are harmless.
 # ---------------------------------------------------------------------------
 
@@ -2089,13 +2335,20 @@ EVERYONE = "*"
 
 
 def default_settings():
-    return {"frame": DEFAULT_FRAME, "rules": []}
+    # max_tokens None = no limit of ours; an int = a hard ceiling per reply.
+    return {"frame": DEFAULT_FRAME, "rules": [], "max_tokens": None}
+
+
+def settings_max_tokens(settings):
+    return (settings or {}).get("max_tokens")
 
 
 def _fill(text, **vals):
     # Question and transcript last: they're the only values that can
     # contain arbitrary text, including something that looks like a slot.
-    for k in ("name", "participants"):
+    from datetime import date
+    vals.setdefault("date", date.today().strftime("%A, %d %B %Y"))
+    for k in ("name", "participants", "date"):
         if k in vals:
             text = text.replace("{" + k + "}", vals[k])
     for k in ("question", "transcript"):
@@ -2162,19 +2415,23 @@ def _with_utility_rules(agent, agents, question, humans, settings, system, user)
 
 def run_agent_turn(agent, agents, question, turns, humans=(), model=DEFAULT_SESSION_MODEL,
                    settings=None, reference_material=None,
-                   max_tokens=DEFAULT_TURN_MAX_TOKENS, effort=None):
+                   effort=None, reasoning=None, search=False):
     """A perspective participant's turn under the frame and rules. Returns
     (text, context). `turns` must already contain the turn addressed to it."""
     ctx = build_turn_context(agent, agents, question, turns, humans=humans,
                              settings=settings, reference_material=reference_material)
-    text = call_model(model, ctx["system"], ctx["user"], max_tokens=max_tokens, effort=effort)
-    ctx["model"] = model
-    return text, ctx
+    r = call_model_full(model, ctx["system"], ctx["user"],
+                        max_tokens=settings_max_tokens(settings), effort=effort,
+                        reasoning=reasoning, search=search)
+    ctx.update(model=model, max_tokens=settings_max_tokens(settings),
+               truncated=r["truncated"], reasoning=reasoning, search=search,
+               sources=r["sources"], notes=r["notes"])
+    return r["text"], ctx
 
 
 def run_observer_turn(observer, question, turns, humans=(), agents=None,
-                      model=DEFAULT_SESSION_MODEL, settings=None,
-                      max_tokens=DEFAULT_MODERATOR_MAX_TOKENS, effort=None):
+                      model=DEFAULT_SESSION_MODEL, settings=None, effort=None,
+                      reasoning=None):
     """The Observer, with its own (editable) persona plus any rules aimed at
     it. Its user message keeps the participant ledger: that is the record it
     checks claims against, not an instruction. Returns (text, context)."""
@@ -2188,13 +2445,17 @@ def run_observer_turn(observer, question, turns, humans=(), agents=None,
             f"in the manner your instructions describe.")
     system, user, names = _with_utility_rules(observer, agents, question, humans,
                                               settings, observer["persona"], user)
-    text = call_model(model, system, user, max_tokens=max_tokens, effort=effort)
-    return text, {"system": system, "user": user, "rules": names, "model": model}
+    r = call_model_full(model, system, user, max_tokens=settings_max_tokens(settings),
+                        effort=effort, reasoning=reasoning)
+    return r["text"], {"system": system, "user": user, "rules": names, "model": model,
+                       "max_tokens": settings_max_tokens(settings),
+                       "truncated": r["truncated"], "reasoning": reasoning,
+                       "notes": r["notes"]}
 
 
 def run_summarizer_turn(summarizer, question, turns, humans=(), agents=None,
-                        model=DEFAULT_SESSION_MODEL, settings=None,
-                        max_tokens=DEFAULT_SUMMARY_MAX_TOKENS, effort=None):
+                        model=DEFAULT_SESSION_MODEL, settings=None, effort=None,
+                        reasoning=None):
     """The Summarizer, with its own (editable) persona and checklist.
     Returns (text, context)."""
     user = build_summary_prompt(question, turns, agents=agents, humans=humans,
@@ -2202,5 +2463,9 @@ def run_summarizer_turn(summarizer, question, turns, humans=(), agents=None,
                                 or DEFAULT_SUMMARY_INSTRUCTIONS)
     system, user, names = _with_utility_rules(summarizer, agents, question, humans,
                                               settings, summarizer["persona"], user)
-    text = call_model(model, system, user, max_tokens=max_tokens, effort=effort)
-    return text, {"system": system, "user": user, "rules": names, "model": model}
+    r = call_model_full(model, system, user, max_tokens=settings_max_tokens(settings),
+                        effort=effort, reasoning=reasoning)
+    return r["text"], {"system": system, "user": user, "rules": names, "model": model,
+                       "max_tokens": settings_max_tokens(settings),
+                       "truncated": r["truncated"], "reasoning": reasoning,
+                       "notes": r["notes"]}
