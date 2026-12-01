@@ -17,13 +17,29 @@ the decisions behind it and what's still open.
 
 ```bash
 pip install -r requirements.txt
-export ANTHROPIC_API_KEY=sk-...
-export OWNER_TOKEN=pick-something-unguessable
+export ANTHROPIC_API_KEY=sk-...      # any subset of the four keys below works
 export OWNER_NAME=YourName
 streamlit run app.py
 ```
 
-Then open `http://localhost:8501/?k=<OWNER_TOKEN>`.
+Then open `http://localhost:8501`. No token needed in personal mode.
+
+## Models and providers
+
+Set any of these as **top-level** secrets (not under a `[section]`):
+
+| Secret | Provider |
+|---|---|
+| `ANTHROPIC_API_KEY` | Anthropic |
+| `OPENAI_API_KEY` | OpenAI |
+| `DEEPSEEK_API_KEY` | DeepSeek |
+| `GOOGLE_API_KEY` (or `GEMINI_API_KEY`) | Google Gemini |
+
+The sidebar lists every model each key can reach, fetched from the
+provider (cached an hour), in two pickers: one for building the slate, one
+for the dialogue. The dialogue model can change between turns; each agent
+turn records and shows which model wrote it. "custom..." takes any
+`provider:model-id` the list filtered out.
 
 With no `DATABASE_URL` set, it writes to `./data` as one JSON file per
 record. Fine locally. **Not** fine on Streamlit Community Cloud, which does
@@ -78,13 +94,17 @@ is correct rather than broken.
 
 ## Deploying
 
-Public app, access scoped by link. Put `ANTHROPIC_API_KEY`, `DATABASE_URL`,
-`OWNER_TOKEN` and `OWNER_NAME` in Streamlit secrets.
+**Personal mode (default).** Opening the URL gives you the full app. The app
+does no checking of its own, so **make the app private** in Streamlit
+Community Cloud (app → Share → restrict who can view to your own account).
+A public app in personal mode lets anyone with the URL spend on all of your
+keys. Set spend limits with every provider regardless.
+
+**Shared mode.** Set `PERSONAL_MODE = "false"` to restore link-scoped access:
 
 - `?k=<app-token>` — full app: create dialogues, sweep, manage agents.
 - `?d=<dialogue-id>` — one dialogue: read and add turns, nothing else.
 - Neither — landing page.
 
-Issue a different app token per person (add rows to `participants`) so the
-app knows who's who without anyone logging in. This filters drive-bys; it
-is not real security. Set a spend limit in the Anthropic console.
+Existing databases pick up the new `turns.model` column automatically on
+startup; no manual SQL.

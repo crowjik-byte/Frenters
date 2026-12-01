@@ -7,8 +7,9 @@ and the storage layer can both change without touching this file.
 
 Descended from the philosophy_dialogue_gui engine, but this is a copy-into,
 not an edit-down: the auto-run loop, rounds, round-robin rotation,
-per-agent model config, multi-provider plumbing and the configurable
-general/question-specific instruction machinery are all absent by design.
+per-agent model config and the configurable general/question-specific
+instruction machinery are all absent by design. Multiple providers came
+back later (see PROVIDERS) as a per-call choice, not a field on agents.
 See DESIGN.md for what was dropped and why.
 
 The central design commitment, which several things here depend on: the
@@ -69,33 +70,113 @@ DEFAULT_MAX_REFERENCE_CHARS = 60_000
 
 EFFORT_LEVELS = ("low", "medium", "high", "xhigh", "max")
 
-KNOWN_MODELS = (
-    "claude-opus-4-5",
-    "claude-sonnet-4-6",
-    "claude-haiku-4-5",
-)
 CUSTOM_MODEL_OPTION = "custom..."
 
 
 # ---------------------------------------------------------------------------
-# API CLIENT
+# PROVIDERS
 #
-# Anthropic only. If a second provider ever matters, it is a contained
-# change in this one function rather than a field on every agent.
-# The caller (app.py) is responsible for putting ANTHROPIC_API_KEY in
-# os.environ before anything below runs -- this module doesn't know or care
-# whether it came from st.secrets, a .env file or a shell export.
+# A model is named "provider:model-id", e.g. "openai:gpt-5" or
+# "google:gemini-2.5-pro". A bare id with no prefix is Anthropic, so
+# anything written before providers existed still works.
+#
+# Anthropic goes through its own SDK. OpenAI, DeepSeek and Google all go
+# through the OpenAI SDK: DeepSeek's API and Google's Gemini endpoint are
+# OpenAI-compatible, so one code path covers three providers.
+#
+# Keys come from the environment. app.py copies them out of st.secrets
+# before anything here runs; this module doesn't care where they came from.
 # ---------------------------------------------------------------------------
 
-_client = None
+PROVIDERS = {
+    "anthropic": {"label": "Anthropic", "env": ("ANTHROPIC_API_KEY",),
+                  "base_url": None},
+    "openai":    {"label": "OpenAI", "env": ("OPENAI_API_KEY",),
+                  "base_url": None},
+    "deepseek":  {"label": "DeepSeek", "env": ("DEEPSEEK_API_KEY",),
+                  "base_url": "https://api.deepseek.com"},
+    "google":    {"label": "Google", "env": ("GOOGLE_API_KEY", "GEMINI_API_KEY"),
+                  "base_url": "https://generativelanguage.googleapis.com/v1beta/openai/"},
+}
+
+# Reasoning models (OpenAI's GPT-5 and o-series, Gemini 2.5+, DeepSeek's
+# reasoner) spend hidden thinking tokens out of the same ceiling as the
+# answer. A 4,000-token ceiling sized for a dialogue turn can be spent
+# entirely on thinking, leaving an empty reply. Raise the ceiling for those
+# providers; you pay only for tokens actually used, so headroom is cheap.
+REASONING_MIN_TOKENS = 16000
 
 
-def get_client():
-    global _client
-    if _client is None:
-        from anthropic import Anthropic
-        _client = Anthropic()  # reads ANTHROPIC_API_KEY from the environment
-    return _client
+def split_model(model):
+    """'openai:gpt-5' -> ('openai', 'gpt-5'); a bare id is Anthropic."""
+    if ":" in model:
+        provider, _, model_id = model.partition(":")
+        if provider in PROVIDERS:
+            return provider, model_id
+    return "anthropic", model
+
+
+def provider_key(provider):
+    for name in PROVIDERS[provider]["env"]:
+        if os.environ.get(name):
+            return os.environ[name]
+    return None
+
+
+def available_providers():
+    """Providers whose API key is present, in display order."""
+    return [p for p in PROVIDERS if provider_key(p)]
+
+
+_clients = {}
+
+
+def get_client(provider="anthropic"):
+    if provider not in _clients:
+        key = provider_key(provider)
+        if not key:
+            names = " or ".join(PROVIDERS[provider]["env"])
+            raise RuntimeError(f"No API key for {PROVIDERS[provider]['label']}: "
+                               f"set {names} in secrets.")
+        if provider == "anthropic":
+            from anthropic import Anthropic
+            _clients[provider] = Anthropic(api_key=key)
+        else:
+            from openai import OpenAI
+            _clients[provider] = OpenAI(api_key=key,
+                                        base_url=PROVIDERS[provider]["base_url"])
+    return _clients[provider]
+
+
+def list_models(provider):
+    """
+    Model ids the provider says this key can use, prefixed, newest-ish
+    first. Asked of the API rather than hard-coded, because hard-coded
+    model lists go stale and a retired id fails only when you hit Send.
+    Filtered to chat models; the filter is a heuristic, and the app keeps
+    a free-text box for anything it drops.
+    """
+    client = get_client(provider)
+    if provider == "anthropic":
+        ids = [m.id for m in client.models.list(limit=100)]
+    else:
+        ids = [m.id for m in client.models.list()]
+    if provider == "google":
+        ids = [i.removeprefix("models/") for i in ids]
+        ids = [i for i in ids if i.startswith("gemini")
+               and not any(x in i for x in ("embedding", "tts", "image", "audio",
+                                             "live", "native"))]
+    elif provider == "openai":
+        ids = [i for i in ids if (i.startswith("gpt-") or i[:2] in ("o1", "o3", "o4"))
+               and not any(x in i for x in ("audio", "realtime", "transcribe", "tts",
+                                             "image", "search", "instruct", "codex"))]
+    ids = sorted(set(ids), reverse=True)
+    return [f"{provider}:{i}" for i in ids]
+
+
+def model_label(model):
+    provider, model_id = split_model(model)
+    return f"{PROVIDERS[provider]['label']} · {model_id}"
 
 
 def call_model(model, system_prompt, user_message,
@@ -104,7 +185,7 @@ def call_model(model, system_prompt, user_message,
     One system prompt plus one user message in, plain text out.
 
     `effort`: one of EFFORT_LEVELS, or None to omit the parameter entirely
-    and let the API use its own default.
+    and let the API use its own default. Anthropic only; ignored elsewhere.
     """
     text, _ = call_model_with_meta(
         model, system_prompt, user_message, max_tokens=max_tokens, effort=effort
@@ -116,23 +197,32 @@ def call_model_with_meta(model, system_prompt, user_message,
                          max_tokens=DEFAULT_TURN_MAX_TOKENS, effort=None):
     """
     Same as call_model, but also reports whether the response was cut off by
-    hitting max_tokens. The API tells us directly via stop_reason, so this
-    reads that field rather than guessing from output length or shape.
+    hitting max_tokens. Every provider says so directly (stop_reason /
+    finish_reason), so this reads that rather than guessing from length.
 
     Returns (text, truncated).
     """
-    client = get_client()
+    provider, model_id = split_model(model)
+    if provider == "anthropic":
+        return _call_anthropic(model_id, system_prompt, user_message, max_tokens, effort)
+    return _call_openai_compatible(provider, model_id, system_prompt, user_message,
+                                   max_tokens)
+
+
+def _call_anthropic(model, system_prompt, user_message, max_tokens, effort):
+    client = get_client("anthropic")
 
     kwargs = {}
     if effort is not None:
         if effort not in EFFORT_LEVELS:
             raise ValueError(f"effort must be one of {EFFORT_LEVELS}, got {effort!r}")
         kwargs["output_config"] = {"effort": effort}
+    if system_prompt:
+        kwargs["system"] = system_prompt
 
     response = client.messages.create(
         model=model,
         max_tokens=max_tokens,
-        system=system_prompt,
         messages=[{"role": "user", "content": user_message}],
         **kwargs,
     )
@@ -159,6 +249,44 @@ def call_model_with_meta(model, system_prompt, user_message,
         )
 
     truncated = getattr(response, "stop_reason", None) == "max_tokens"
+    return text, truncated
+
+
+def _call_openai_compatible(provider, model, system_prompt, user_message, max_tokens):
+    client = get_client(provider)
+    # DeepSeek's chat model caps output at 8K and rejects a larger request,
+    # and it doesn't reason, so it needs no headroom. Its reasoner does.
+    if provider == "deepseek" and "reasoner" not in model:
+        budget = min(max_tokens, 8192)
+    else:
+        budget = max(max_tokens, REASONING_MIN_TOKENS)
+
+    messages = []
+    if system_prompt:
+        messages.append({"role": "system", "content": system_prompt})
+    messages.append({"role": "user", "content": user_message})
+
+    # OpenAI's current models reject `max_tokens` and want
+    # `max_completion_tokens`; DeepSeek and Gemini's compatible endpoint
+    # take the older name.
+    limit = ({"max_completion_tokens": budget} if provider == "openai"
+             else {"max_tokens": budget})
+
+    response = client.chat.completions.create(model=model, messages=messages, **limit)
+
+    choice = response.choices[0]
+    text = (choice.message.content or "").strip()
+    truncated = choice.finish_reason == "length"
+
+    if not text:
+        if truncated:
+            raise RuntimeError(
+                f"{model} used its whole token budget ({budget}) on hidden "
+                f"reasoning and returned no answer. Try again, or pick a "
+                f"non-reasoning model for this role."
+            )
+        raise RuntimeError(f"{model} returned an empty reply "
+                           f"(finish_reason={choice.finish_reason!r}).")
     return text, truncated
 
 
@@ -1617,6 +1745,18 @@ def _json_call(model, system_prompt, prompt, max_tokens, effort, what):
     try:
         return json.loads(raw)
     except json.JSONDecodeError as e:
+        # Some non-Anthropic models put a sentence before or after the JSON
+        # despite being asked not to. Try the outermost bracketed span
+        # before giving up.
+        starts = [i for i in (raw.find("{"), raw.find("[")) if i != -1]
+        if starts:
+            i = min(starts)
+            j = raw.rfind("}" if raw[i] == "{" else "]")
+            if j > i:
+                try:
+                    return json.loads(raw[i:j + 1])
+                except json.JSONDecodeError:
+                    pass
         raise ValueError(f"{what} did not return valid JSON: {e}\n"
                          f"Raw response was:\n{raw}")
 

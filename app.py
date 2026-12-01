@@ -1,16 +1,24 @@
 """
 Streamlit UI for the human-directed dialogue app.
 
-ACCESS MODEL (DESIGN.md §12) -- a query-param token checked on load:
+ACCESS MODEL. Two modes, chosen by the PERSONAL_MODE secret (default on):
 
+  Personal (PERSONAL_MODE unset or true): opening the app's URL gives the
+  full app as the owner. No token, no link. Protection comes from making
+  the app private in Streamlit Community Cloud's sharing settings -- the
+  app itself does no checking, so a public app in this mode is open to
+  anyone who finds the URL, on your API keys.
+
+  Shared (PERSONAL_MODE = "false"): the original link-scoped model.
     ?k=<app-token>       full app: create dialogues, sweep, manage agents
     ?d=<dialogue-uuid>   participant link: read and append turns on that one
                          dialogue, nothing else
     (neither)            landing page
 
-Issue a different app token per person; each maps to a display name, so
-nobody logs in but the app still knows who they are. Not real security --
-it filters drive-bys, which at family scale is the actual threat model.
+MODELS. Two choices in the sidebar: one for building the slate (sweep,
+choose, personas, recommendations), one for everything said inside a
+dialogue (agent turns, Observer, Summarizer). The dialogue model can be
+changed between turns, and each agent turn records which model wrote it.
 
 STREAMLIT NOTE. Text widgets keyed with `key=` keep their own last value,
 so assigning st.session_state[key] after the widget has rendered once
@@ -43,12 +51,105 @@ def _secret(name, default=None):
     return os.environ.get(name, default)
 
 
+def _export_keys():
+    """Copy every provider's API key from secrets into the environment,
+    where engine.py looks for them."""
+    for p in engine.PROVIDERS.values():
+        for name in p["env"]:
+            val = _secret(name)
+            if val:
+                os.environ[name] = val
+
+
 @st.cache_resource
 def get_store():
-    api_key = _secret("ANTHROPIC_API_KEY")
-    if api_key:
-        os.environ["ANTHROPIC_API_KEY"] = api_key
+    _export_keys()
     return store.get_storage(dsn=_secret("DATABASE_URL"))
+
+
+def personal_mode():
+    return str(_secret("PERSONAL_MODE", "true")).strip().lower() not in ("false", "0", "no")
+
+
+# ---------------------------------------------------------------------------
+# MODEL CHOICE
+# ---------------------------------------------------------------------------
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def _models_for(provider):
+    try:
+        return engine.list_models(provider), None
+    except Exception as err:
+        return [], str(err)
+
+
+def all_models():
+    models, errors = [], []
+    for p in engine.available_providers():
+        found, err = _models_for(p)
+        models += found
+        if err:
+            errors.append(f"{engine.PROVIDERS[p]['label']}: {err}")
+    return models, errors
+
+
+def _default_model(models):
+    preferred = "anthropic:" + engine.DEFAULT_SESSION_MODEL
+    if preferred in models:
+        return preferred
+    sonnets = [m for m in models if m.startswith("anthropic:") and "sonnet" in m]
+    if sonnets:
+        return sonnets[0]
+    return models[0] if models else engine.DEFAULT_SESSION_MODEL
+
+
+def model_picker(label, state_key, help=None):
+    """Selectbox over every model the configured keys can reach, plus a
+    free-text escape hatch for anything the list filtered out."""
+    models, _ = all_models()
+    current = st.session_state.get(state_key) or _default_model(models)
+    options = list(models)
+    if current not in options:
+        options.insert(0, current)
+    options.append(engine.CUSTOM_MODEL_OPTION)
+
+    choice = st.selectbox(
+        label, options, index=options.index(current), key=f"_pick_{state_key}",
+        help=help,
+        format_func=lambda m: m if m == engine.CUSTOM_MODEL_OPTION else engine.model_label(m))
+    if choice == engine.CUSTOM_MODEL_OPTION:
+        typed = st.text_input("provider:model-id", key=f"_custom_{state_key}",
+                              placeholder="e.g. openai:gpt-5 or deepseek:deepseek-chat")
+        choice = typed.strip() or current
+    st.session_state[state_key] = choice
+    return choice
+
+
+def gen_model():
+    return st.session_state.get("gen_model") or _default_model(all_models()[0])
+
+
+def dialogue_model():
+    return st.session_state.get("dialogue_model") or _default_model(all_models()[0])
+
+
+def render_model_sidebar():
+    providers = engine.available_providers()
+    if not providers:
+        st.error("No API keys found. Add at least one of ANTHROPIC_API_KEY, "
+                 "OPENAI_API_KEY, DEEPSEEK_API_KEY, GOOGLE_API_KEY to secrets "
+                 "as top-level keys.")
+        return
+    model_picker("Model for building the slate", "gen_model",
+                 help="Sweep, choosing, writing personas, recommending perspectives.")
+    model_picker("Model for the dialogue", "dialogue_model",
+                 help="Every agent turn, the Observer and the Summarizer. "
+                      "Change it between turns if you like; each turn records "
+                      "which model wrote it.")
+    _, errors = all_models()
+    for e in errors:
+        st.caption(f"⚠️ Couldn't list models — {e}")
+    st.caption("Keys found: " + ", ".join(engine.PROVIDERS[p]["label"] for p in providers))
 
 
 def storage_mode():
@@ -119,6 +220,21 @@ def _qp(name):
     return v or None
 
 
+def owner_participant(db):
+    """The owner's participant record, creating it if nobody exists yet."""
+    token = _secret("OWNER_TOKEN")
+    if token:
+        p = db.participant_by_token(token)
+        if p:
+            return p
+    people = db.list_participants()
+    if people:
+        return people[0]
+    import secrets as _s
+    return db.upsert_participant(_secret("OWNER_NAME", "Owner"),
+                                 token or _s.token_urlsafe(16))
+
+
 def resolve_access(db):
     """
     Returns (mode, participant, dialogue_id).
@@ -126,6 +242,9 @@ def resolve_access(db):
     """
     app_token = _qp("k")
     dialogue_id = _qp("d")
+
+    if personal_mode():
+        return "app", owner_participant(db), dialogue_id
 
     participant = db.participant_by_token(app_token) if app_token else None
 
@@ -178,6 +297,8 @@ def render_transcript(turns, agents):
             if t.get("addressee"):
                 header += f" → {t['addressee']}"
             st.markdown(f"**{header}**")
+            if is_agent and t.get("model"):
+                st.caption(engine.model_label(t["model"]))
             st.markdown(t["body"])
 
 
@@ -273,6 +394,28 @@ def pick_names(key, candidates=None, library=None, preselected=(), allow_free=Tr
             if n in picked and n not in chosen_lib:
                 picked.remove(n)
 
+    # Anything picked that isn't a sweep candidate or a library agent was
+    # typed in by hand. It MUST be rendered: otherwise the count goes up,
+    # nothing appears, and the one path where the person supplies the
+    # content themselves is also the one where they can't check it landed
+    # or remove it.
+    known = {c["name"] for c in (candidates or [])} | {a["name"] for a in (library or [])}
+    freenotes = st.session_state.get(f"_freenotes_{key}", {})
+    hand = [n for n in picked if n not in known]
+    if hand:
+        st.caption("Added by hand")
+        for n in hand:
+            c1, c2 = st.columns([6, 1])
+            note = freenotes.get(n, "")
+            c1.markdown(f"**{n}**" + (f" — {note}" if note else
+                                      " — *no description given; the persona will be "
+                                      "written from the name alone*"))
+            if c2.button("Remove", key=f"{key}_rm_{n}"):
+                picked.remove(n)
+                freenotes.pop(n, None)
+                st.session_state[state_key] = picked
+                st.rerun()
+
     if allow_free:
         extra = st.text_input(
             "Add one nobody swept (name, then a colon, then one line on what it holds)",
@@ -281,10 +424,14 @@ def pick_names(key, candidates=None, library=None, preselected=(), allow_free=Tr
         if extra.strip() and st.button("Add", key=f"{key}_addfree"):
             nm = extra.split(":", 1)[0].strip().replace(" ", "_")
             note = extra.split(":", 1)[1].strip() if ":" in extra else ""
-            if nm and nm not in picked:
+            if not nm:
+                st.session_state["error"] = "Needs a name before the colon."
+            elif nm in picked:
+                st.session_state["error"] = f"{nm} is already on the list."
+            else:
                 picked.append(nm)
                 st.session_state.setdefault(f"_freenotes_{key}", {})[nm] = note
-            _bump(f"{key}_free")
+                _bump(f"{key}_free")
             st.rerun()
 
     st.session_state[state_key] = picked
@@ -363,7 +510,7 @@ def page_new_dialogue(db, participant):
                 try:
                     hist = [{"role": t["role"], "content": t["content"]}
                             for t in st.session_state["q_history"][:-1]]
-                    r = engine.refine_question(hist, qmsg)
+                    r = engine.refine_question(hist, qmsg, model=gen_model())
                     st.session_state["q_history"].append(
                         {"role": "assistant", "content": r["reply"],
                          "display": r["display_reply"]})
@@ -421,7 +568,8 @@ def page_new_dialogue(db, participant):
         st.session_state["error"] = ""
         with st.spinner("Casting a wide net…"):
             try:
-                st.session_state["sweep"] = engine.sweep_candidates(question, count=int(sweep_count))
+                st.session_state["sweep"] = engine.sweep_candidates(question, count=int(sweep_count),
+                                                                       model=gen_model())
                 for k in ("choice", "slate", "refine_history"):
                     st.session_state[k] = None if k != "refine_history" else []
                 st.session_state["_picked_slate"] = None
@@ -447,7 +595,8 @@ def page_new_dialogue(db, participant):
             with st.spinner("Choosing…"):
                 try:
                     st.session_state["choice"] = engine.choose_perspectives(
-                        question, sweep["candidates"], count=int(slate_count))
+                        question, sweep["candidates"], count=int(slate_count),
+                        model=gen_model())
                     st.session_state["_picked_slate"] = list(
                         st.session_state["choice"]["chosen"])
                 except Exception as err:
@@ -487,7 +636,8 @@ def page_new_dialogue(db, participant):
                 try:
                     st.session_state["slate"] = engine.write_personas(
                         question, picked_with_notes("slate", picked, sweep["candidates"]),
-                        candidates=sweep["candidates"], tensions=choice["tensions"])
+                        candidates=sweep["candidates"], tensions=choice["tensions"],
+                        model=gen_model())
                 except Exception as err:
                     st.session_state["error"] = str(err)
             st.rerun()
@@ -516,7 +666,7 @@ def page_new_dialogue(db, participant):
             try:
                 result = engine.refine_perspectives(
                     question, slate, st.session_state["refine_history"][:-1], msg,
-                    candidates=sweep["candidates"])
+                    candidates=sweep["candidates"], model=gen_model())
                 st.session_state["refine_history"].append(
                     {"role": "assistant", "content": result["reply"]})
                 if result["perspectives"] is not None:
@@ -618,7 +768,7 @@ def page_dialogue(db, dialogue_id, speaker_name, participant_id=None, can_share=
                             st.session_state["turn_error"] = f"Could not read files: {err}"
                     st.rerun()
 
-    if can_share:
+    if can_share and not personal_mode():
         with st.expander("Invite someone"):
             st.caption("Anyone with this link can read the dialogue and add turns to it. "
                        "It grants nothing else — no access to your agent library or other dialogues.")
@@ -660,17 +810,20 @@ def page_dialogue(db, dialogue_id, speaker_name, participant_id=None, can_share=
         # A turn addressed to another human invokes nothing. This is the
         # append/invoke split that makes multiple participants work.
         if target is not None:
+            dm = dialogue_model()
             all_turns = [engine.make_turn(t["speaker"], t["body"], t.get("addressee"))
                          for t in db.list_turns(dialogue_id)]
             try:
                 if target["kind"] == "utility" and target["name"] == engine.DEFAULT_MODERATOR_NAME:
                     with st.spinner(f"{target['name']} is reading the exchange…"):
                         reply = engine.ask_moderator(target, d["question"], all_turns,
-                                                     humans=humans, agents=agents)
+                                                     humans=humans, agents=agents,
+                                                     model=dm)
                 elif target["kind"] == "utility" and target["name"] == engine.DEFAULT_SUMMARIZER_NAME:
                     with st.spinner("Summarizing…"):
                         reply = engine.summarize_dialogue(d["question"], all_turns,
-                                                          agents=agents, humans=humans)
+                                                          agents=agents, humans=humans,
+                                                          model=dm)
                 else:
                     with st.spinner(f"{target['name']} is thinking…"):
                         extra = (engine.MODERATOR_ENGAGEMENT_INSTRUCTIONS
@@ -679,8 +832,8 @@ def page_dialogue(db, dialogue_id, speaker_name, participant_id=None, can_share=
                         ref = (d.get("reference") or {}).get("text")
                         reply = engine.ask_agent(target, agents, d["question"], all_turns,
                                                  humans=humans, extra_instructions=extra,
-                                                 reference_material=ref)
-                db.append_turn(dialogue_id, target["name"], reply)
+                                                 reference_material=ref, model=dm)
+                db.append_turn(dialogue_id, target["name"], reply, model=dm)
             except Exception as e:
                 # Must survive the rerun below, or the user sees nothing at
                 # all -- st.error() written here is discarded on rerun.
@@ -698,8 +851,10 @@ def page_dialogue(db, dialogue_id, speaker_name, participant_id=None, can_share=
         with st.spinner("Summarizing…"):
             try:
                 summary = engine.summarize_dialogue(d["question"], all_turns,
-                                                    agents=agents, humans=humans)
-                db.append_turn(dialogue_id, engine.DEFAULT_SUMMARIZER_NAME, summary)
+                                                    agents=agents, humans=humans,
+                                                    model=dialogue_model())
+                db.append_turn(dialogue_id, engine.DEFAULT_SUMMARIZER_NAME, summary,
+                               model=dialogue_model())
             except Exception as e:
                 st.session_state["turn_error"] = f"Summarizer failed: {e}"
         st.rerun()
@@ -722,7 +877,8 @@ def page_dialogue(db, dialogue_id, speaker_name, participant_id=None, can_share=
                         all_turns = [engine.make_turn(t["speaker"], t["body"], t.get("addressee"))
                                      for t in turns]
                         st.session_state[f"_rec_{dialogue_id}"] = engine.recommend_perspectives(
-                            d["question"], all_turns, candidates=cands or None)
+                            d["question"], all_turns, candidates=cands or None,
+                            model=gen_model())
                     except Exception as err:
                         st.session_state["turn_error"] = f"Recommender failed: {err}"
                 st.rerun()
@@ -732,7 +888,8 @@ def page_dialogue(db, dialogue_id, speaker_name, participant_id=None, can_share=
                         all_turns = [engine.make_turn(t["speaker"], t["body"], t.get("addressee"))
                                      for t in turns]
                         st.session_state[f"_rec_{dialogue_id}"] = engine.recommend_perspectives(
-                            d["question"], all_turns, candidates=None)
+                            d["question"], all_turns, candidates=None,
+                            model=gen_model())
                     except Exception as err:
                         st.session_state["turn_error"] = f"Recommender failed: {err}"
                 st.rerun()
@@ -767,7 +924,7 @@ def page_dialogue(db, dialogue_id, speaker_name, participant_id=None, can_share=
                             new_agents += engine.write_personas(
                                 d["question"],
                                 picked_with_notes(f"add_{dialogue_id}", fresh, cands),
-                                candidates=cands)
+                                candidates=cands, model=gen_model())
                         db.update_dialogue(dialogue_id, agents=agents + new_agents)
                         st.session_state[f"_picked_add_{dialogue_id}"] = []
                         st.session_state[f"_rec_{dialogue_id}"] = None
@@ -893,6 +1050,8 @@ def main():
     # --- full app ---
     with st.sidebar:
         st.markdown(f"**{participant['display_name']}**")
+        render_model_sidebar()
+        st.divider()
         mode, detail = storage_mode()
         if mode == "postgres":
             st.caption(f"Saving to {detail}")

@@ -77,7 +77,8 @@ class Storage:
     def update_dialogue(self, dialogue_id, **fields): raise NotImplementedError
 
     # -- turns (append-only) --
-    def append_turn(self, dialogue_id, speaker, body, addressee=None, author_id=None): raise NotImplementedError
+    def append_turn(self, dialogue_id, speaker, body, addressee=None, author_id=None,
+                    model=None): raise NotImplementedError
     def list_turns(self, dialogue_id): raise NotImplementedError
 
 
@@ -223,7 +224,8 @@ class JsonStorage(Storage):
         os.makedirs(d, exist_ok=True)
         return d
 
-    def append_turn(self, dialogue_id, speaker, body, addressee=None, author_id=None):
+    def append_turn(self, dialogue_id, speaker, body, addressee=None, author_id=None,
+                    model=None):
         d = self._turn_dir(dialogue_id)
         seq = len([f for f in os.listdir(d) if f.endswith(".json")])
         rec = {
@@ -234,6 +236,7 @@ class JsonStorage(Storage):
             "body": body,
             "addressee": addressee,
             "author_id": author_id,
+            "model": model,
             "created_at": now(),
         }
         # seq-prefixed filename so a directory listing sorts correctly
@@ -318,6 +321,7 @@ CREATE TABLE IF NOT EXISTS turns (
     UNIQUE (dialogue_id, seq)
 );
 CREATE INDEX IF NOT EXISTS turns_dialogue_idx ON turns (dialogue_id, seq);
+ALTER TABLE turns ADD COLUMN IF NOT EXISTS model TEXT;
 """
 
 
@@ -329,6 +333,21 @@ class PostgresStorage(Storage):
         self._psycopg = psycopg
         self._dict_row = dict_row
         self.dsn = dsn
+        self._ensure_columns()
+
+    def _ensure_columns(self):
+        """
+        Columns added after the first release, applied on startup so an
+        upgrade needs no manual SQL. Idempotent. A failure here is not
+        fatal: the app still runs, it just won't record the model per turn.
+        """
+        try:
+            with self._conn() as c, c.cursor() as cur:
+                cur.execute("ALTER TABLE turns ADD COLUMN IF NOT EXISTS model TEXT")
+                c.commit()
+            self.has_model_column = True
+        except Exception:
+            self.has_model_column = False
 
     def _conn(self):
         # prepare_threshold=None disables psycopg's automatic prepared
@@ -346,6 +365,7 @@ class PostgresStorage(Storage):
         with self._conn() as c, c.cursor() as cur:
             cur.execute(SCHEMA_SQL)
             c.commit()
+        self.has_model_column = True
 
     @staticmethod
     def _clean(row):
@@ -474,7 +494,8 @@ class PostgresStorage(Storage):
         return self._clean(row)
 
     # -- turns --
-    def append_turn(self, dialogue_id, speaker, body, addressee=None, author_id=None):
+    def append_turn(self, dialogue_id, speaker, body, addressee=None, author_id=None,
+                    model=None):
         """
         seq is assigned inside the transaction from the current max, and
         UNIQUE (dialogue_id, seq) means a concurrent append fails loudly
@@ -486,12 +507,22 @@ class PostgresStorage(Storage):
                     cur.execute("SELECT COALESCE(MAX(seq) + 1, 0) AS next FROM turns "
                                 "WHERE dialogue_id = %s", (dialogue_id,))
                     seq = cur.fetchone()["next"]
-                    cur.execute(
-                        """INSERT INTO turns (id, dialogue_id, seq, speaker, body,
-                                              addressee, author_id)
-                           VALUES (%s,%s,%s,%s,%s,%s,%s) RETURNING *""",
-                        (new_id(), dialogue_id, seq, speaker, body, addressee, author_id),
-                    )
+                    if getattr(self, "has_model_column", False):
+                        cur.execute(
+                            """INSERT INTO turns (id, dialogue_id, seq, speaker, body,
+                                                  addressee, author_id, model)
+                               VALUES (%s,%s,%s,%s,%s,%s,%s,%s) RETURNING *""",
+                            (new_id(), dialogue_id, seq, speaker, body, addressee,
+                             author_id, model),
+                        )
+                    else:
+                        cur.execute(
+                            """INSERT INTO turns (id, dialogue_id, seq, speaker, body,
+                                                  addressee, author_id)
+                               VALUES (%s,%s,%s,%s,%s,%s,%s) RETURNING *""",
+                            (new_id(), dialogue_id, seq, speaker, body, addressee,
+                             author_id),
+                        )
                     row = cur.fetchone()
                     c.commit()
                 return self._clean(row)
@@ -563,10 +594,11 @@ def migrate_json_to_postgres(json_root, dsn, verbose=True):
             with dst._conn() as c, c.cursor() as cur:
                 cur.execute(
                     """INSERT INTO turns (id, dialogue_id, seq, speaker, body,
-                                          addressee, author_id, created_at)
-                       VALUES (%s,%s,%s,%s,%s,%s,%s,%s)""",
+                                          addressee, author_id, created_at, model)
+                       VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
                     (t["id"], t["dialogue_id"], t["seq"], t["speaker"], t["body"],
-                     t.get("addressee"), t.get("author_id"), t["created_at"]),
+                     t.get("addressee"), t.get("author_id"), t["created_at"],
+                     t.get("model")),
                 )
                 c.commit()
             counts["turns"] += 1
