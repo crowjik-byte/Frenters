@@ -35,15 +35,48 @@ Set any of these as **top-level** secrets (not under a `[section]`):
 | `DEEPSEEK_API_KEY` | DeepSeek |
 | `GOOGLE_API_KEY` (or `GEMINI_API_KEY`) | Google Gemini |
 
-The sidebar lists every model each key can reach, fetched from the
-provider (cached an hour), in two pickers: one for building the slate, one
-for the dialogue. The dialogue model can change between turns; each agent
-turn records and shows which model wrote it. "custom..." takes any
-`provider:model-id` the list filtered out.
+Model lists are fetched from each provider (cached an hour). "custom..."
+takes any `provider:model-id` the list filtered out.
 
-With no `DATABASE_URL` set, it writes to `./data` as one JSON file per
-record. Fine locally. **Not** fine on Streamlit Community Cloud, which does
-not guarantee persistence of local files and may delete them at any time.
+## Starting a dialogue
+
+Choose how many participants. Each slot is one of:
+
+- **A model as itself** — no persona, no instructions of its own.
+- **Generate a perspective** — filled from a sweep (sweep → choose → confirm → write).
+- **From the library** — a saved perspective.
+
+Then assign a model to every participant. With no generated slots, the sweep
+is skipped.
+
+## Frame and rules
+
+Bare by default. A participant is sent its persona (empty for a model as
+itself) as the system prompt, and the **frame** as the message:
+
+```
+This is the question that was asked:
+
+{question}
+
+Here is how the conversation has developed so far:
+
+{transcript}
+
+Respond to the latest message.
+```
+
+Everything else is a **rule** you write in the app: in a dialogue's *Frame
+and rules* panel, or in *Library → Rules* for reuse. A rule goes in the system
+prompt or at the end of the message, applies to every participant or one
+named one (including the Observer and Summarizer), and can use `{name}`,
+`{participants}` and `{question}`. A dialogue keeps its own copy of its rules.
+
+Each agent turn stores exactly what it was sent; open *What X saw* under the
+turn. The Observer's and Summarizer's instructions are editable per dialogue.
+
+The wording of the rules used before the bare baseline is in the project doc
+`dialogue-tool-rule-texts.md`.
 
 ## Moving to Postgres
 
@@ -106,5 +139,5 @@ keys. Set spend limits with every provider regardless.
 - `?d=<dialogue-id>` — one dialogue: read and add turns, nothing else.
 - Neither — landing page.
 
-Existing databases pick up the new `turns.model` column automatically on
-startup; no manual SQL.
+Existing databases pick up new columns and the `rules` table automatically
+on startup; no manual SQL.

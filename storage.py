@@ -71,15 +71,20 @@ class Storage:
 
     # -- dialogues --
     def create_dialogue(self, title, question, agents, created_by, sweep=None,
-                        selection=None, reference=None): raise NotImplementedError
+                        selection=None, reference=None, settings=None): raise NotImplementedError
     def get_dialogue(self, dialogue_id): raise NotImplementedError
     def list_dialogues(self, created_by=None): raise NotImplementedError
     def update_dialogue(self, dialogue_id, **fields): raise NotImplementedError
 
     # -- turns (append-only) --
     def append_turn(self, dialogue_id, speaker, body, addressee=None, author_id=None,
-                    model=None): raise NotImplementedError
+                    model=None, context=None): raise NotImplementedError
     def list_turns(self, dialogue_id): raise NotImplementedError
+
+    # -- rules library: {id, name, text, position, created_by, created_at} --
+    def save_rule(self, rule, created_by, rule_id=None): raise NotImplementedError
+    def list_rules(self, created_by=None): raise NotImplementedError
+    def delete_rule(self, rule_id): raise NotImplementedError
 
 
 # ---------------------------------------------------------------------------
@@ -94,7 +99,7 @@ class JsonStorage(Storage):
 
     def __init__(self, root="./data"):
         self.root = root
-        for sub in ("participants", "agents", "dialogues", "turns"):
+        for sub in ("participants", "agents", "dialogues", "turns", "rules"):
             os.makedirs(os.path.join(root, sub), exist_ok=True)
 
     # -- helpers --
@@ -187,7 +192,7 @@ class JsonStorage(Storage):
 
     # -- dialogues --
     def create_dialogue(self, title, question, agents, created_by, sweep=None,
-                        selection=None, reference=None):
+                        selection=None, reference=None, settings=None):
         rec = {
             "id": new_id(),
             "schema_version": SCHEMA_VERSION,
@@ -197,6 +202,7 @@ class JsonStorage(Storage):
             "sweep": sweep,
             "selection": selection,
             "reference": reference,
+            "settings": settings,
             "created_by": created_by,
             "created_at": now(),
         }
@@ -225,7 +231,7 @@ class JsonStorage(Storage):
         return d
 
     def append_turn(self, dialogue_id, speaker, body, addressee=None, author_id=None,
-                    model=None):
+                    model=None, context=None):
         d = self._turn_dir(dialogue_id)
         seq = len([f for f in os.listdir(d) if f.endswith(".json")])
         rec = {
@@ -237,6 +243,7 @@ class JsonStorage(Storage):
             "addressee": addressee,
             "author_id": author_id,
             "model": model,
+            "context": context,
             "created_at": now(),
         }
         # seq-prefixed filename so a directory listing sorts correctly
@@ -257,6 +264,28 @@ class JsonStorage(Storage):
             except (json.JSONDecodeError, OSError):
                 continue
         return sorted(out, key=lambda t: t["seq"])
+
+    # -- rules --
+    def save_rule(self, rule, created_by, rule_id=None):
+        rid = rule_id or rule.get("id") or new_id()
+        old = self._read("rules", rid) or {}
+        rec = {"id": rid, "name": rule["name"], "text": rule["text"],
+               "position": rule.get("position", "system"),
+               "created_by": created_by,
+               "created_at": old.get("created_at") or now()}
+        return self._write("rules", rec)
+
+    def list_rules(self, created_by=None):
+        out = [r for r in self._read_all("rules")
+               if created_by is None or r["created_by"] == created_by]
+        return sorted(out, key=lambda r: r["name"].lower())
+
+    def delete_rule(self, rule_id):
+        try:
+            os.remove(self._path("rules", rule_id))
+            return True
+        except FileNotFoundError:
+            return False
 
 
 # ---------------------------------------------------------------------------
@@ -324,6 +353,22 @@ CREATE INDEX IF NOT EXISTS turns_dialogue_idx ON turns (dialogue_id, seq);
 ALTER TABLE turns ADD COLUMN IF NOT EXISTS model TEXT;
 """
 
+# Applied at every startup by PostgresStorage._ensure_columns, so upgrading
+# a live database needs no manual SQL. Every statement is idempotent.
+UPGRADE_SQL = """
+ALTER TABLE turns ADD COLUMN IF NOT EXISTS model TEXT;
+ALTER TABLE turns ADD COLUMN IF NOT EXISTS context JSONB;
+ALTER TABLE dialogues ADD COLUMN IF NOT EXISTS settings JSONB;
+CREATE TABLE IF NOT EXISTS rules (
+    id              UUID PRIMARY KEY,
+    name            TEXT NOT NULL,
+    text            TEXT NOT NULL,
+    position        TEXT NOT NULL DEFAULT 'system',
+    created_by      UUID,
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+"""
+
 
 class PostgresStorage(Storage):
 
@@ -343,7 +388,7 @@ class PostgresStorage(Storage):
         """
         try:
             with self._conn() as c, c.cursor() as cur:
-                cur.execute("ALTER TABLE turns ADD COLUMN IF NOT EXISTS model TEXT")
+                cur.execute(UPGRADE_SQL)
                 c.commit()
             self.has_model_column = True
         except Exception:
@@ -364,6 +409,7 @@ class PostgresStorage(Storage):
     def init_schema(self):
         with self._conn() as c, c.cursor() as cur:
             cur.execute(SCHEMA_SQL)
+            cur.execute(UPGRADE_SQL)
             c.commit()
         self.has_model_column = True
 
@@ -446,18 +492,19 @@ class PostgresStorage(Storage):
 
     # -- dialogues --
     def create_dialogue(self, title, question, agents, created_by, sweep=None,
-                        selection=None, reference=None):
+                        selection=None, reference=None, settings=None):
         from psycopg.types.json import Jsonb
         with self._conn() as c, c.cursor() as cur:
             cur.execute(
                 """INSERT INTO dialogues (id, schema_version, title, question,
                                           agents, sweep, selection, reference,
-                                          created_by)
-                   VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING *""",
+                                          settings, created_by)
+                   VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING *""",
                 (new_id(), SCHEMA_VERSION, title, question,
                  Jsonb(agents), Jsonb(sweep) if sweep else None,
                  Jsonb(selection) if selection else None,
-                 Jsonb(reference) if reference else None, created_by),
+                 Jsonb(reference) if reference else None,
+                 Jsonb(settings) if settings else None, created_by),
             )
             row = cur.fetchone()
             c.commit()
@@ -479,13 +526,15 @@ class PostgresStorage(Storage):
 
     def update_dialogue(self, dialogue_id, **fields):
         from psycopg.types.json import Jsonb
-        allowed = {"title", "question", "agents", "sweep", "selection", "reference"}
+        allowed = {"title", "question", "agents", "sweep", "selection", "reference",
+                   "settings"}
         sets, vals = [], []
         for k, v in fields.items():
             if k not in allowed:
                 raise ValueError(f"Cannot update field {k!r}")
             sets.append(f"{k} = %s")
-            vals.append(Jsonb(v) if k in ("agents", "sweep", "selection", "reference") else v)
+            vals.append(Jsonb(v) if k in ("agents", "sweep", "selection", "reference",
+                                          "settings") else v)
         vals.append(dialogue_id)
         with self._conn() as c, c.cursor() as cur:
             cur.execute(f"UPDATE dialogues SET {', '.join(sets)} WHERE id = %s RETURNING *", vals)
@@ -495,7 +544,7 @@ class PostgresStorage(Storage):
 
     # -- turns --
     def append_turn(self, dialogue_id, speaker, body, addressee=None, author_id=None,
-                    model=None):
+                    model=None, context=None):
         """
         seq is assigned inside the transaction from the current max, and
         UNIQUE (dialogue_id, seq) means a concurrent append fails loudly
@@ -508,12 +557,13 @@ class PostgresStorage(Storage):
                                 "WHERE dialogue_id = %s", (dialogue_id,))
                     seq = cur.fetchone()["next"]
                     if getattr(self, "has_model_column", False):
+                        from psycopg.types.json import Jsonb
                         cur.execute(
                             """INSERT INTO turns (id, dialogue_id, seq, speaker, body,
-                                                  addressee, author_id, model)
-                               VALUES (%s,%s,%s,%s,%s,%s,%s,%s) RETURNING *""",
+                                                  addressee, author_id, model, context)
+                               VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING *""",
                             (new_id(), dialogue_id, seq, speaker, body, addressee,
-                             author_id, model),
+                             author_id, model, Jsonb(context) if context else None),
                         )
                     else:
                         cur.execute(
@@ -535,6 +585,38 @@ class PostgresStorage(Storage):
             cur.execute("SELECT * FROM turns WHERE dialogue_id = %s ORDER BY seq",
                         (dialogue_id,))
             return [self._clean(r) for r in cur.fetchall()]
+
+    # -- rules --
+    def save_rule(self, rule, created_by, rule_id=None):
+        rid = rule_id or rule.get("id") or new_id()
+        with self._conn() as c, c.cursor() as cur:
+            cur.execute(
+                """INSERT INTO rules (id, name, text, position, created_by)
+                   VALUES (%s,%s,%s,%s,%s)
+                   ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name,
+                       text = EXCLUDED.text, position = EXCLUDED.position
+                   RETURNING *""",
+                (rid, rule["name"], rule["text"], rule.get("position", "system"),
+                 created_by))
+            row = cur.fetchone()
+            c.commit()
+        return self._clean(row)
+
+    def list_rules(self, created_by=None):
+        with self._conn() as c, c.cursor() as cur:
+            if created_by is None:
+                cur.execute("SELECT * FROM rules ORDER BY lower(name)")
+            else:
+                cur.execute("SELECT * FROM rules WHERE created_by = %s ORDER BY lower(name)",
+                            (created_by,))
+            return [self._clean(r) for r in cur.fetchall()]
+
+    def delete_rule(self, rule_id):
+        with self._conn() as c, c.cursor() as cur:
+            cur.execute("DELETE FROM rules WHERE id = %s", (rule_id,))
+            deleted = cur.rowcount > 0
+            c.commit()
+        return deleted
 
 
 # ---------------------------------------------------------------------------

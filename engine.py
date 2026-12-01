@@ -525,7 +525,11 @@ def validate_agent(agent):
         raise ValueError(f"Agent is missing required field(s): {missing} -- got {agent!r}")
 
     for f in AGENT_FIELDS:
-        if not isinstance(agent[f], str) or not agent[f].strip():
+        if not isinstance(agent[f], str):
+            raise ValueError(f"Agent field '{f}' must be a string -- got {agent[f]!r}")
+        # persona may be empty: a participant that is just a model, given no
+        # instructions of its own. Everything else must say something.
+        if f != "persona" and not agent[f].strip():
             raise ValueError(f"Agent field '{f}' must be a non-empty string -- got {agent[f]!r}")
 
     if agent["kind"] not in AGENT_KINDS:
@@ -890,6 +894,54 @@ to decide.
 """.strip()
 
 
+# ---------------------------------------------------------------------------
+# MODELS AS THEMSELVES
+#
+# An agent may carry an optional "model" field. Absent or None means "use
+# the dialogue's model". This is the one place the old rule (an agent is
+# four strings) bends: per-agent models are back, but as an optional
+# override, so every existing agent and every library agent still works
+# unchanged. The library does not store it -- a persona is reusable across
+# models, an assignment is a fact about one dialogue.
+# ---------------------------------------------------------------------------
+
+def model_as_itself(model, name=None, anonymous=False):
+    """
+    A perspective agent that is just a model: empty persona, so it receives
+    no instructions of its own. An earlier version gave it a line saying it
+    had no assigned perspective; dropped because that line nudged behavior
+    in the one condition meant to have none. The description is for the
+    human's roster panel and is not sent to anyone unless a rule sends it.
+    """
+    import re
+    _, model_id = split_model(model)
+    if name is None:
+        name = re.sub(r"[^A-Za-z0-9]+", "_", model_id).strip("_") or "Model"
+    description = ("A participant with no assigned perspective, speaking for itself."
+                   if anonymous else
+                   f"{model_label(model)}, speaking as itself with no assigned perspective.")
+    return {"name": name, "persona": "", "description": description,
+            "kind": "perspective", "model": model}
+
+
+def model_panel(models, anonymous=False):
+    """One as-itself agent per model, with unique names. Anonymous panels
+    are named Participant_A, _B... so nobody can tell which model is which
+    from the roster; the human can, from the roster panel and each turn."""
+    out, used = [], set()
+    for i, m in enumerate(models):
+        if anonymous:
+            name = f"Participant_{chr(ord('A') + i)}"
+        else:
+            base = model_as_itself(m)["name"]
+            name, n = base, 2
+            while name in used:
+                name, n = f"{base}_{n}", n + 1
+        used.add(name)
+        out.append(model_as_itself(m, name=name, anonymous=anonymous))
+    return out
+
+
 def default_moderator():
     return {
         "name": DEFAULT_MODERATOR_NAME,
@@ -1066,6 +1118,7 @@ def default_summarizer():
         "persona": DEFAULT_SUMMARIZER_PERSONA,
         "description": DEFAULT_SUMMARIZER_DESCRIPTION,
         "kind": "utility",
+        "instructions": DEFAULT_SUMMARY_INSTRUCTIONS,
     }
 
 
@@ -1083,9 +1136,8 @@ def build_summary_prompt(question, turns, agents=None, humans=(), instructions=N
 
     return f"""Below is a transcript of an exploration of the question: "{question}"
 
-The participants include AI agents each reasoning from a different named
-perspective, and one or more humans taking part directly. It was framed for
-everyone as mutual exploration, not a debate with a winner.
+The participants include AI agents and one or more humans taking part
+directly.
 
 {roster_note}
 {instructions}
@@ -1996,3 +2048,159 @@ def never_engaged(turns, agents, humans=(), quote_ngram=DEFAULT_QUOTE_NGRAM):
     reached = {n for counts in tally["named"].values() for n in counts}
     reached |= {n for counts in tally["quoted"].values() for n in counts}
     return [a["name"] for a in perspective_agents(agents) if a["name"] not in reached]
+
+
+# ---------------------------------------------------------------------------
+# DIALOGUE SETTINGS: THE FRAME AND THE RULES
+#
+# The bare baseline. A perspective participant receives:
+#   system prompt  = its persona (possibly empty) + any rules aimed at it
+#                    + shared reference material, if any
+#   user message   = the frame, filled in with the question and transcript,
+#                    + any rules placed at the end of the message
+#
+# Nothing else. No participation frame, no roster, no own-name line, no
+# brevity nudge -- those were all rules, and they come back only when the
+# person running the dialogue writes them back in. Their old wording is
+# kept in the project doc dialogue-tool-rule-texts.md.
+#
+# settings = {"frame": str, "rules": [rule, ...]}
+# rule     = {"name", "text", "position": "system"|"end",
+#             "scope": "*" (every perspective participant) | an agent name,
+#             "on": bool}
+#
+# Rule text may use {name} (the participant receiving it), {participants}
+# (everyone else present) and {question}. Plain substitution, not
+# str.format, so stray braces in a rule are harmless.
+# ---------------------------------------------------------------------------
+
+DEFAULT_FRAME = """This is the question that was asked:
+
+{question}
+
+Here is how the conversation has developed so far:
+
+{transcript}
+
+Respond to the latest message."""
+
+RULE_POSITIONS = {"system": "System prompt", "end": "End of the message"}
+EVERYONE = "*"
+
+
+def default_settings():
+    return {"frame": DEFAULT_FRAME, "rules": []}
+
+
+def _fill(text, **vals):
+    # Question and transcript last: they're the only values that can
+    # contain arbitrary text, including something that looks like a slot.
+    for k in ("name", "participants"):
+        if k in vals:
+            text = text.replace("{" + k + "}", vals[k])
+    for k in ("question", "transcript"):
+        if k in vals:
+            text = text.replace("{" + k + "}", vals[k])
+    return text
+
+
+def rules_for(agent, rules, position):
+    out = []
+    for r in rules or []:
+        if not r.get("on", True) or r.get("position", "system") != position:
+            continue
+        scope = r.get("scope", EVERYONE)
+        if scope == agent["name"] or (scope == EVERYONE and agent["kind"] == "perspective"):
+            out.append(r)
+    return out
+
+
+def _slot_values(agent, agents, question, humans):
+    others = [a["name"] for a in perspective_agents(agents) if a["name"] != agent["name"]]
+    others += [h for h in humans if h != agent["name"]]
+    return {"name": agent["name"], "participants": ", ".join(others), "question": question}
+
+
+def build_turn_context(agent, agents, question, turns, humans=(), settings=None,
+                       reference_material=None):
+    """Exactly what a perspective participant will be sent, as a dict:
+    {"system", "user", "rules"}. Stored on the turn so the app can show
+    what each participant saw."""
+    settings = settings or default_settings()
+    rules = settings.get("rules") or []
+    vals = _slot_values(agent, agents, question, humans)
+
+    sys_rules = rules_for(agent, rules, "system")
+    end_rules = rules_for(agent, rules, "end")
+
+    parts = [agent.get("persona", "")]
+    parts += [_fill(r["text"], **vals) for r in sys_rules]
+    if reference_material and reference_material.strip():
+        parts.append("Documents provided for this dialogue:\n\n" + reference_material.strip())
+    system = "\n\n".join(p.strip() for p in parts if p and p.strip())
+
+    transcript = render_transcript(turns) or "(Nothing has been said yet.)"
+    user = _fill(settings.get("frame") or DEFAULT_FRAME, transcript=transcript, **vals)
+    if end_rules:
+        user += "\n\n" + "\n\n".join(_fill(r["text"], **vals).strip() for r in end_rules)
+
+    return {"system": system, "user": user,
+            "rules": [r["name"] for r in sys_rules + end_rules]}
+
+
+def _with_utility_rules(agent, agents, question, humans, settings, system, user):
+    rules = (settings or {}).get("rules") or []
+    vals = _slot_values(agent, agents or [], question, humans)
+    sys_rules = rules_for(agent, rules, "system")
+    end_rules = rules_for(agent, rules, "end")
+    if sys_rules:
+        system = "\n\n".join([system] + [_fill(r["text"], **vals).strip() for r in sys_rules])
+    if end_rules:
+        user = "\n\n".join([user] + [_fill(r["text"], **vals).strip() for r in end_rules])
+    return system, user, [r["name"] for r in sys_rules + end_rules]
+
+
+def run_agent_turn(agent, agents, question, turns, humans=(), model=DEFAULT_SESSION_MODEL,
+                   settings=None, reference_material=None,
+                   max_tokens=DEFAULT_TURN_MAX_TOKENS, effort=None):
+    """A perspective participant's turn under the frame and rules. Returns
+    (text, context). `turns` must already contain the turn addressed to it."""
+    ctx = build_turn_context(agent, agents, question, turns, humans=humans,
+                             settings=settings, reference_material=reference_material)
+    text = call_model(model, ctx["system"], ctx["user"], max_tokens=max_tokens, effort=effort)
+    ctx["model"] = model
+    return text, ctx
+
+
+def run_observer_turn(observer, question, turns, humans=(), agents=None,
+                      model=DEFAULT_SESSION_MODEL, settings=None,
+                      max_tokens=DEFAULT_MODERATOR_MAX_TOKENS, effort=None):
+    """The Observer, with its own (editable) persona plus any rules aimed at
+    it. Its user message keeps the participant ledger: that is the record it
+    checks claims against, not an instruction. Returns (text, context)."""
+    transcript = render_transcript(turns)
+    if not transcript:
+        raise ValueError("Nothing to observe -- the dialogue is empty.")
+    ledger = ("\n\n" + build_participant_ledger(agents, turns, humans=humans)) if agents else ""
+    user = (f"The question under exploration is: {question}{ledger}\n\n"
+            f"The exchange so far:\n\n{transcript}\n\n"
+            f"The final turn above is addressed to you. Answer what was asked, "
+            f"in the manner your instructions describe.")
+    system, user, names = _with_utility_rules(observer, agents, question, humans,
+                                              settings, observer["persona"], user)
+    text = call_model(model, system, user, max_tokens=max_tokens, effort=effort)
+    return text, {"system": system, "user": user, "rules": names, "model": model}
+
+
+def run_summarizer_turn(summarizer, question, turns, humans=(), agents=None,
+                        model=DEFAULT_SESSION_MODEL, settings=None,
+                        max_tokens=DEFAULT_SUMMARY_MAX_TOKENS, effort=None):
+    """The Summarizer, with its own (editable) persona and checklist.
+    Returns (text, context)."""
+    user = build_summary_prompt(question, turns, agents=agents, humans=humans,
+                                instructions=summarizer.get("instructions")
+                                or DEFAULT_SUMMARY_INSTRUCTIONS)
+    system, user, names = _with_utility_rules(summarizer, agents, question, humans,
+                                              settings, summarizer["persona"], user)
+    text = call_model(model, system, user, max_tokens=max_tokens, effort=effort)
+    return text, {"system": system, "user": user, "rules": names, "model": model}

@@ -15,10 +15,18 @@ ACCESS MODEL. Two modes, chosen by the PERSONAL_MODE secret (default on):
                          dialogue, nothing else
     (neither)            landing page
 
-MODELS. Two choices in the sidebar: one for building the slate (sweep,
-choose, personas, recommendations), one for everything said inside a
-dialogue (agent turns, Observer, Summarizer). The dialogue model can be
-changed between turns, and each agent turn records which model wrote it.
+NEW DIALOGUE. Pick a number of participants; each slot is a model as
+itself (empty persona), a generated perspective (via the sweep), or a
+saved perspective from the library. Every participant gets a model at the
+end. With no generated slots the sweep is skipped.
+
+PROMPTS. Bare by default: a participant gets its persona (if any) plus the
+rules aimed at it as the system prompt, and the editable frame (question +
+transcript) as the message. Rules are written in the app, per dialogue or
+in the library. Each turn stores what it was sent ("What X saw").
+
+MODELS. Sidebar: one model for building the slate, one for the Observer,
+Summarizer and any participant without its own model.
 
 STREAMLIT NOTE. Text widgets keyed with `key=` keep their own last value,
 so assigning st.session_state[key] after the widget has rendered once
@@ -142,14 +150,31 @@ def render_model_sidebar():
         return
     model_picker("Model for building the slate", "gen_model",
                  help="Sweep, choosing, writing personas, recommending perspectives.")
-    model_picker("Model for the dialogue", "dialogue_model",
-                 help="Every agent turn, the Observer and the Summarizer. "
-                      "Change it between turns if you like; each turn records "
-                      "which model wrote it.")
+    model_picker("Model for the Observer and Summarizer", "dialogue_model",
+                 help="Also used by any participant left on “(dialogue model)” "
+                      "in a dialogue's Models panel. Each turn records which "
+                      "model wrote it.")
     _, errors = all_models()
     for e in errors:
         st.caption(f"⚠️ Couldn't list models — {e}")
     st.caption("Keys found: " + ", ".join(engine.PROVIDERS[p]["label"] for p in providers))
+
+
+INHERIT_MODEL = "(dialogue model)"
+
+
+def agent_model_select(label, key, current=None, allow_inherit=True):
+    """Per-agent model choice. Returns a model string, or None meaning
+    'use whatever the dialogue model is when this agent speaks'."""
+    models, _ = all_models()
+    options = ([INHERIT_MODEL] if allow_inherit else []) + list(models)
+    if current and current not in options:
+        options.insert(1 if allow_inherit else 0, current)
+    start = current if current in options else options[0]
+    choice = st.selectbox(
+        label, options, index=options.index(start), key=key,
+        format_func=lambda m: m if m == INHERIT_MODEL else engine.model_label(m))
+    return None if choice == INHERIT_MODEL else choice
 
 
 def storage_mode():
@@ -300,6 +325,15 @@ def render_transcript(turns, agents):
             if is_agent and t.get("model"):
                 st.caption(engine.model_label(t["model"]))
             st.markdown(t["body"])
+            ctx = t.get("context")
+            if ctx:
+                with st.expander(f"What {t['speaker']} saw"):
+                    st.caption("Rules applied: " + (", ".join(ctx.get("rules") or [])
+                                                    or "none"))
+                    st.markdown("**System prompt**")
+                    st.code(ctx.get("system") or "(empty)", language=None, wrap_lines=True)
+                    st.markdown("**Message**")
+                    st.code(ctx.get("user") or "", language=None, wrap_lines=True)
 
 
 def render_roster(agents, expanded=False):
@@ -308,6 +342,8 @@ def render_roster(agents, expanded=False):
     with st.expander(f"Who's in this dialogue ({len(perspectives)} perspectives)", expanded=expanded):
         for a in perspectives:
             st.markdown(f"**{a['name']}** — {a['description']}")
+            if a.get("model"):
+                st.caption(f"Runs on {engine.model_label(a['model'])}")
         if utilities:
             st.caption("Also present, acting on the dialogue rather than in it:")
             for a in utilities:
@@ -464,31 +500,18 @@ def render_tensions(selection, compact=False):
 # PAGE: NEW DIALOGUE
 # ---------------------------------------------------------------------------
 
+SLOT_DEFAULT = "A model as itself"
+SLOT_GENERATE = "Generate a perspective"
+SLOT_LIBRARY = "From the library"
+
+
+def _letter(i):
+    return chr(ord("A") + i)
+
+
 def page_new_dialogue(db, participant):
     st.subheader("New dialogue")
-
     library = db.list_agents(created_by=participant["id"])
-    if library:
-        with st.expander(f"Or start from your library ({len(library)} saved agents)"):
-            st.caption("Skips the sweep. Useful for continuing a question with the "
-                       "same slate after a long dialogue has gone stale.")
-            lq = st.text_area("The question", key=_gkey("lib_question"), height=80)
-            lib_picked = pick_names("libstart", library=library, allow_free=False,
-                                    label="Roster")
-            if st.button("Start from library", disabled=not (lq.strip() and lib_picked)):
-                roster = [{k: a[k] for k in ("name", "persona", "description", "kind")}
-                          for a in library if a["name"] in lib_picked]
-                roster.append(engine.default_moderator())
-                roster.append(engine.default_summarizer())
-                try:
-                    engine.validate_roster(roster)
-                except ValueError as err:
-                    st.error(str(err))
-                    return
-                d = db.create_dialogue(lq[:60], lq, roster, participant["id"])
-                st.session_state["_picked_libstart"] = []
-                st.query_params["d"] = d["id"]
-                st.rerun()
 
     question = st.text_area("The question", value=st.session_state["question"],
                             key=_gkey("question_input"), height=100,
@@ -560,130 +583,217 @@ def page_new_dialogue(db, participant):
                 st.session_state["reference"] = None
                 st.rerun()
 
-    c1, c2, c3 = st.columns([1, 1, 2])
-    sweep_count = c1.number_input("Sweep width", 8, 40, engine.DEFAULT_SWEEP_COUNT)
-    slate_count = c2.number_input("Perspectives", 2, 10, engine.DEFAULT_PERSPECTIVE_COUNT)
+    # --- participants: one slot each ---
+    st.markdown("### Participants")
+    n = int(st.number_input("How many", 1, 10, 3, key="slot_n"))
+    slot_options = [SLOT_DEFAULT, SLOT_GENERATE] + ([SLOT_LIBRARY] if library else [])
+    slots = []
+    for i in range(n):
+        c1, c2 = st.columns([1, 2])
+        kind = c1.selectbox(f"Participant {_letter(i)}", slot_options, key=f"slot_kind_{i}")
+        pick = None
+        if kind == SLOT_LIBRARY:
+            pick = c2.selectbox("Saved agent", [a["name"] for a in library],
+                                key=f"slot_lib_{i}")
+        slots.append({"kind": kind, "library": pick})
+    st.caption("A model as itself gets no instructions of its own. Generated "
+               "perspectives come from a sweep. Models are assigned to everyone "
+               "at the end.")
 
-    if c3.button("Sweep for perspectives", type="primary", disabled=not question.strip()):
-        st.session_state["error"] = ""
-        with st.spinner("Casting a wide net…"):
-            try:
-                st.session_state["sweep"] = engine.sweep_candidates(question, count=int(sweep_count),
-                                                                       model=gen_model())
-                for k in ("choice", "slate", "refine_history"):
-                    st.session_state[k] = None if k != "refine_history" else []
+    n_gen = sum(1 for sl in slots if sl["kind"] == SLOT_GENERATE)
+    sweep = choice = None
+    slate = []
+    if n_gen:
+        slate_count = n_gen
+        st.markdown(f"### Generating {n_gen} perspective{'s' if n_gen != 1 else ''}")
+        c1, c3 = st.columns([1, 2])
+        sweep_count = c1.number_input("Sweep width", 8, 40, engine.DEFAULT_SWEEP_COUNT)
+
+        if c3.button("Sweep for perspectives", type="primary", disabled=not question.strip()):
+            st.session_state["error"] = ""
+            with st.spinner("Casting a wide net…"):
+                try:
+                    st.session_state["sweep"] = engine.sweep_candidates(question, count=int(sweep_count),
+                                                                           model=gen_model())
+                    for k in ("choice", "slate", "refine_history"):
+                        st.session_state[k] = None if k != "refine_history" else []
+                    st.session_state["_picked_slate"] = None
+                except Exception as err:
+                    st.session_state["error"] = str(err)
+            st.rerun()
+
+        if st.session_state["error"]:
+            st.error(st.session_state["error"])
+
+        sweep = st.session_state["sweep"]
+        if not sweep:
+            return
+
+        choice = st.session_state.get("choice")
+        slate = st.session_state.get("slate")
+        render_sweep(sweep, [a["name"] for a in slate] if slate else
+                     (choice["chosen"] if choice else None))
+
+        # --- step 1: choose (names only, no personas yet) ---
+        if not choice:
+            if st.button(f"Choose {int(slate_count)} from these"):
+                with st.spinner("Choosing…"):
+                    try:
+                        st.session_state["choice"] = engine.choose_perspectives(
+                            question, sweep["candidates"], count=int(slate_count),
+                            model=gen_model())
+                        st.session_state["_picked_slate"] = list(
+                            st.session_state["choice"]["chosen"])
+                    except Exception as err:
+                        st.session_state["error"] = str(err)
+                st.rerun()
+            return
+
+        # --- step 2: confirm or change, before any personas are written ---
+        if not slate:
+            st.markdown("### Proposed slate")
+            if choice.get("rationale"):
+                st.caption(choice["rationale"])
+            if choice.get("added_outside_sweep"):
+                st.warning("Added by the selector, not in the sweep: "
+                           + ", ".join(f"`{n}`" for n in choice["added_outside_sweep"]))
+            render_tensions(choice, compact=True)
+
+            defaults = sweep.get("default_slate") or []
+            if defaults:
+                overlap = [n for n in defaults if n in choice["chosen"]]
+                st.caption(f"{len(overlap)} of {len(defaults)} of its own first instincts "
+                           f"made this slate. All of them would mean the wide sweep "
+                           f"changed nothing.")
+
+            if choice.get("near_misses"):
+                with st.expander("Close calls it rejected"):
+                    for nm in choice["near_misses"]:
+                        st.markdown(f"`{nm['name']}` — {nm.get('why_not', '')}")
+
+            st.divider()
+            picked = pick_names("slate", candidates=sweep["candidates"], library=library,
+                                preselected=choice["chosen"], label="Agreed slate")
+
+            c1, c2 = st.columns([1, 3])
+            if c1.button("Write personas", type="primary", disabled=len(picked) < 1):
+                with st.spinner("Writing personas…"):
+                    try:
+                        st.session_state["slate"] = engine.write_personas(
+                            question, picked_with_notes("slate", picked, sweep["candidates"]),
+                            candidates=sweep["candidates"], tensions=choice["tensions"],
+                            model=gen_model())
+                    except Exception as err:
+                        st.session_state["error"] = str(err)
+                st.rerun()
+            if c2.button("Choose again"):
+                st.session_state["choice"] = None
                 st.session_state["_picked_slate"] = None
-            except Exception as err:
-                st.session_state["error"] = str(err)
-        st.rerun()
+                st.rerun()
+            return
 
-    if st.session_state["error"]:
-        st.error(st.session_state["error"])
+        # --- step 3: the written slate ---
+        st.markdown("### The slate")
+        for a in slate:
+            with st.expander(f"**{a['name']}** — {a['description']}"):
+                st.markdown("*Persona (what this agent is told):*")
+                st.code(a["persona"], language=None)
 
-    sweep = st.session_state["sweep"]
-    if not sweep:
-        return
+        st.markdown("#### Adjust")
+        for turn in st.session_state["refine_history"]:
+            with st.chat_message(turn["role"]):
+                st.markdown(turn["content"])
 
-    choice = st.session_state.get("choice")
-    slate = st.session_state.get("slate")
-    render_sweep(sweep, [a["name"] for a in slate] if slate else
-                 (choice["chosen"] if choice else None))
-
-    # --- step 1: choose (names only, no personas yet) ---
-    if not choice:
-        if st.button(f"Choose {int(slate_count)} from these"):
-            with st.spinner("Choosing…"):
+        msg = st.chat_input("Reword a persona, swap someone, rebalance…")
+        if msg:
+            st.session_state["refine_history"].append({"role": "user", "content": msg})
+            with st.spinner("Revising…"):
                 try:
-                    st.session_state["choice"] = engine.choose_perspectives(
-                        question, sweep["candidates"], count=int(slate_count),
-                        model=gen_model())
-                    st.session_state["_picked_slate"] = list(
-                        st.session_state["choice"]["chosen"])
+                    result = engine.refine_perspectives(
+                        question, slate, st.session_state["refine_history"][:-1], msg,
+                        candidates=sweep["candidates"], model=gen_model())
+                    st.session_state["refine_history"].append(
+                        {"role": "assistant", "content": result["reply"]})
+                    if result["perspectives"] is not None:
+                        st.session_state["slate"] = result["perspectives"]
                 except Exception as err:
-                    st.session_state["error"] = str(err)
+                    st.session_state["refine_history"].append(
+                        {"role": "assistant", "content": f"Error: {err}"})
             st.rerun()
-        return
 
-    # --- step 2: confirm or change, before any personas are written ---
-    if not slate:
-        st.markdown("### Proposed slate")
-        if choice.get("rationale"):
-            st.caption(choice["rationale"])
-        if choice.get("added_outside_sweep"):
-            st.warning("Added by the selector, not in the sweep: "
-                       + ", ".join(f"`{n}`" for n in choice["added_outside_sweep"]))
-        render_tensions(choice, compact=True)
 
-        defaults = sweep.get("default_slate") or []
-        if defaults:
-            overlap = [n for n in defaults if n in choice["chosen"]]
-            st.caption(f"{len(overlap)} of {len(defaults)} of its own first instincts "
-                       f"made this slate. All of them would mean the wide sweep "
-                       f"changed nothing.")
+    else:
+        if st.session_state["error"]:
+            st.error(st.session_state["error"])
 
-        if choice.get("near_misses"):
-            with st.expander("Close calls it rejected"):
-                for nm in choice["near_misses"]:
-                    st.markdown(f"`{nm['name']}` — {nm.get('why_not', '')}")
+    _final_step(db, participant, question, slots, slate, library,
+                sweep=sweep if n_gen else None, choice=choice if n_gen else None)
 
-        st.divider()
-        picked = pick_names("slate", candidates=sweep["candidates"], library=library,
-                            preselected=choice["chosen"], label="Agreed slate")
 
-        c1, c2 = st.columns([1, 3])
-        if c1.button("Write personas", type="primary", disabled=len(picked) < 2):
-            with st.spinner("Writing personas…"):
-                try:
-                    st.session_state["slate"] = engine.write_personas(
-                        question, picked_with_notes("slate", picked, sweep["candidates"]),
-                        candidates=sweep["candidates"], tensions=choice["tensions"],
-                        model=gen_model())
-                except Exception as err:
-                    st.session_state["error"] = str(err)
-            st.rerun()
-        if c2.button("Choose again"):
-            st.session_state["choice"] = None
-            st.session_state["_picked_slate"] = None
-            st.rerun()
-        return
+def _final_step(db, participant, question, slots, slate, library, sweep=None, choice=None):
+    """Every participant in slot order, each with a model, then start."""
+    st.divider()
+    st.markdown("### Models")
+    lib_by_name = {a["name"]: a for a in library}
+    gen = list(slate)
+    n_gen_slots = sum(1 for sl in slots if sl["kind"] == SLOT_GENERATE)
+    if len(gen) != n_gen_slots:
+        st.caption(f"The slate has {len(gen)} perspective(s) for {n_gen_slots} "
+                   f"generated slot(s); all of the slate is used.")
 
-    # --- step 3: the written slate ---
-    st.markdown("### The slate")
-    for a in slate:
-        with st.expander(f"**{a['name']}** — {a['description']}"):
-            st.markdown("*Persona (what this agent is told):*")
-            st.code(a["persona"], language=None)
+    has_default = any(sl["kind"] == SLOT_DEFAULT for sl in slots)
+    anonymous = has_default and st.checkbox(
+        "Hide which model is which from the participants",
+        help="Participants that are a model as themselves get neutral names "
+             "(Participant_A, _B…) instead of their model's name. You still "
+             "see the model on every turn.")
 
-    st.markdown("#### Adjust")
-    for turn in st.session_state["refine_history"]:
-        with st.chat_message(turn["role"]):
-            st.markdown(turn["content"])
+    # (slot letter, base agent or None for a model-as-itself, label)
+    rows = []
+    for i, sl in enumerate(slots):
+        if sl["kind"] == SLOT_GENERATE:
+            if gen:
+                a = gen.pop(0)
+                rows.append((_letter(i), a, a["name"]))
+        elif sl["kind"] == SLOT_LIBRARY and sl["library"] in lib_by_name:
+            a = lib_by_name[sl["library"]]
+            rows.append((_letter(i), {k: a[k] for k in ("name", "persona", "description",
+                                                        "kind")}, a["name"]))
+        else:
+            rows.append((_letter(i), None, f"Participant {_letter(i)} (a model as itself)"))
+    for a in gen:  # slate bigger than its slots
+        rows.append(("+", a, a["name"]))
 
-    msg = st.chat_input("Reword a persona, swap someone, rebalance…")
-    if msg:
-        st.session_state["refine_history"].append({"role": "user", "content": msg})
-        with st.spinner("Revising…"):
-            try:
-                result = engine.refine_perspectives(
-                    question, slate, st.session_state["refine_history"][:-1], msg,
-                    candidates=sweep["candidates"], model=gen_model())
-                st.session_state["refine_history"].append(
-                    {"role": "assistant", "content": result["reply"]})
-                if result["perspectives"] is not None:
-                    st.session_state["slate"] = result["perspectives"]
-            except Exception as err:
-                st.session_state["refine_history"].append(
-                    {"role": "assistant", "content": f"Error: {err}"})
-        st.rerun()
+    models, _ = all_models()
+    chosen = []
+    for j, (letter, agent, label) in enumerate(rows):
+        default = models[j % len(models)] if (agent is None and models) else None
+        m = agent_model_select(label, f"final_model_{j}",
+                               current=default or dialogue_model(), allow_inherit=False)
+        chosen.append(m)
 
     st.divider()
     title = st.text_input("Title", value=question[:60], key=_gkey("new_title"))
     c1, c2 = st.columns(2)
     add_moderator = c1.checkbox("Include the Observer", value=True)
-    save_to_library = c2.checkbox("Save these agents to the library", value=True)
+    save_to_library = bool(slate) and c2.checkbox("Save generated perspectives to the library",
+                                                  value=True)
 
-    if st.button("Start dialogue", type="primary"):
-        roster = list(slate)
+    if st.button("Start dialogue", type="primary", disabled=not (question.strip() and rows)):
+        roster, used = [], set()
+        for (letter, agent, _), m in zip(rows, chosen):
+            if agent is None:
+                agent = engine.model_as_itself(
+                    m, name=f"Participant_{letter}" if anonymous else None,
+                    anonymous=anonymous)
+            else:
+                agent = dict(agent, model=m)
+            base, k = agent["name"], 2
+            while agent["name"] in used:
+                agent["name"] = f"{base}_{k}"
+                k += 1
+            used.add(agent["name"])
+            roster.append(agent)
         if add_moderator:
             roster.append(engine.default_moderator())
         roster.append(engine.default_summarizer())
@@ -700,8 +810,10 @@ def page_new_dialogue(db, participant):
         d = db.create_dialogue(
             title or question[:60], question, roster, participant["id"],
             sweep=sweep,
-            selection={k: choice[k] for k in ("rationale", "tensions", "near_misses")},
+            selection=({k: choice[k] for k in ("rationale", "tensions", "near_misses")}
+                       if choice else None),
             reference=st.session_state.get("reference"),
+            settings=engine.default_settings(),
         )
         for k in ("sweep", "choice", "slate", "reference", "q_proposal"):
             st.session_state[k] = None
@@ -768,6 +880,9 @@ def page_dialogue(db, dialogue_id, speaker_name, participant_id=None, can_share=
                             st.session_state["turn_error"] = f"Could not read files: {err}"
                     st.rerun()
 
+    if can_share:
+        render_setup(db, d, participant_id)
+
     if can_share and not personal_mode():
         with st.expander("Invite someone"):
             st.caption("Anyone with this link can read the dialogue and add turns to it. "
@@ -814,26 +929,25 @@ def page_dialogue(db, dialogue_id, speaker_name, participant_id=None, can_share=
             all_turns = [engine.make_turn(t["speaker"], t["body"], t.get("addressee"))
                          for t in db.list_turns(dialogue_id)]
             try:
+                settings = d.get("settings") or engine.default_settings()
                 if target["kind"] == "utility" and target["name"] == engine.DEFAULT_MODERATOR_NAME:
                     with st.spinner(f"{target['name']} is reading the exchange…"):
-                        reply = engine.ask_moderator(target, d["question"], all_turns,
-                                                     humans=humans, agents=agents,
-                                                     model=dm)
+                        reply, ctx = engine.run_observer_turn(
+                            target, d["question"], all_turns, humans=humans,
+                            agents=agents, model=dm, settings=settings)
                 elif target["kind"] == "utility" and target["name"] == engine.DEFAULT_SUMMARIZER_NAME:
                     with st.spinner("Summarizing…"):
-                        reply = engine.summarize_dialogue(d["question"], all_turns,
-                                                          agents=agents, humans=humans,
-                                                          model=dm)
+                        reply, ctx = engine.run_summarizer_turn(
+                            target, d["question"], all_turns, humans=humans,
+                            agents=agents, model=dm, settings=settings)
                 else:
                     with st.spinner(f"{target['name']} is thinking…"):
-                        extra = (engine.MODERATOR_ENGAGEMENT_INSTRUCTIONS
-                                 if engine.find_agent(agents, engine.DEFAULT_MODERATOR_NAME)
-                                 else None)
-                        ref = (d.get("reference") or {}).get("text")
-                        reply = engine.ask_agent(target, agents, d["question"], all_turns,
-                                                 humans=humans, extra_instructions=extra,
-                                                 reference_material=ref, model=dm)
-                db.append_turn(dialogue_id, target["name"], reply, model=dm)
+                        reply, ctx = engine.run_agent_turn(
+                            target, agents, d["question"], all_turns, humans=humans,
+                            model=target.get("model") or dm, settings=settings,
+                            reference_material=(d.get("reference") or {}).get("text"))
+                db.append_turn(dialogue_id, target["name"], reply,
+                               model=ctx["model"], context=ctx)
             except Exception as e:
                 # Must survive the rerun below, or the user sees nothing at
                 # all -- st.error() written here is discarded on rerun.
@@ -850,18 +964,66 @@ def page_dialogue(db, dialogue_id, speaker_name, participant_id=None, can_share=
                      for t in turns]
         with st.spinner("Summarizing…"):
             try:
-                summary = engine.summarize_dialogue(d["question"], all_turns,
-                                                    agents=agents, humans=humans,
-                                                    model=dialogue_model())
+                summarizer = (engine.find_agent(agents, engine.DEFAULT_SUMMARIZER_NAME)
+                              or engine.default_summarizer())
+                summary, ctx = engine.run_summarizer_turn(
+                    summarizer, d["question"], all_turns, humans=humans, agents=agents,
+                    model=dialogue_model(),
+                    settings=d.get("settings") or engine.default_settings())
                 db.append_turn(dialogue_id, engine.DEFAULT_SUMMARIZER_NAME, summary,
-                               model=dialogue_model())
+                               model=ctx["model"], context=ctx)
             except Exception as e:
                 st.session_state["turn_error"] = f"Summarizer failed: {e}"
         st.rerun()
 
+    # --- per-agent models ---
+    if can_share:
+        with st.expander("Models"):
+            st.caption("Which model each perspective speaks with. Takes effect on "
+                       "its next turn; earlier turns keep the model that wrote them.")
+            changed = False
+            new_agents = []
+            for a in agents:
+                if a["kind"] != "perspective":
+                    new_agents.append(a)
+                    continue
+                m = agent_model_select(a["name"], f"agent_model_{dialogue_id}_{a['name']}",
+                                       current=a.get("model"))
+                if m != a.get("model"):
+                    changed = True
+                new_agents.append(dict(a, model=m) if m else
+                                  {k: v for k, v in a.items() if k != "model"})
+            if changed and st.button("Save model assignments"):
+                db.update_dialogue(dialogue_id, agents=new_agents)
+                st.rerun()
+
     # --- add a perspective mid-dialogue ---
     if can_share:
-        with st.expander("Bring in another perspective"):
+        with st.expander("Bring in another participant"):
+            st.markdown("**A model as itself**")
+            c1, c2 = st.columns([3, 1])
+            with c1:
+                new_m = agent_model_select("Model", f"addmodel_{dialogue_id}",
+                                           current=dialogue_model(), allow_inherit=False)
+            if c2.button("Add", key=f"addmodel_btn_{dialogue_id}"):
+                taken = {a["name"] for a in agents}
+                anon = any(a["name"].startswith("Participant_") for a in agents)
+                if anon:
+                    i = 0
+                    while f"Participant_{chr(65 + i)}" in taken:
+                        i += 1
+                    new = engine.model_as_itself(new_m, name=f"Participant_{chr(65 + i)}",
+                                                 anonymous=True)
+                else:
+                    new = engine.model_as_itself(new_m)
+                    base, k = new["name"], 2
+                    while new["name"] in taken:
+                        new["name"] = f"{base}_{k}"
+                        k += 1
+                db.update_dialogue(dialogue_id, agents=agents + [new])
+                st.rerun()
+            st.divider()
+            st.markdown("**A perspective**")
             sweep = d.get("sweep") or {}
             cands = sweep.get("candidates") or []
             library = db.list_agents(created_by=participant_id) if participant_id else []
@@ -977,14 +1139,187 @@ def page_dialogue(db, dialogue_id, speaker_name, participant_id=None, can_share=
 
 
 # ---------------------------------------------------------------------------
+# DIALOGUE SETUP: FRAME, RULES, OBSERVER AND SUMMARIZER INSTRUCTIONS
+# ---------------------------------------------------------------------------
+
+def _scope_label(x):
+    return "Every participant" if x == engine.EVERYONE else x
+
+
+def render_setup(db, d, participant_id):
+    did = d["id"]
+    agents = d["agents"]
+    settings = d.get("settings") or engine.default_settings()
+    rules = settings.get("rules") or []
+    on = [r["name"] for r in rules if r.get("on", True)]
+    label = "Frame and rules" + (f" ({len(on)} on)" if on else " (bare)")
+    with st.expander(label):
+        g = _gkey(f"setup_{did}")
+        st.caption("Each participant receives its own persona (empty for a model as "
+                   "itself) plus the rules aimed at it as the system prompt, and the "
+                   "frame below as the message. Nothing else. Changes apply from "
+                   "the next turn; each turn records what it was sent.")
+        frame = st.text_area(
+            "Frame", settings.get("frame") or engine.DEFAULT_FRAME, height=180,
+            key=f"{g}_frame",
+            help="{question} and {transcript} are filled in. Rules and the frame "
+                 "can also use {name} (the participant receiving it) and "
+                 "{participants} (everyone else present).")
+
+        scopes = [engine.EVERYONE] + [a["name"] for a in agents]
+        edited = []
+        if rules:
+            st.markdown("**Rules in this dialogue**")
+        for i, r in enumerate(rules):
+            with st.container(border=True):
+                c1, c2, c3, c4 = st.columns([1, 2, 2, 1])
+                r_on = c1.checkbox("On", r.get("on", True), key=f"{g}_on_{i}")
+                scope = r.get("scope", engine.EVERYONE)
+                if scope not in scopes:
+                    scopes_i = scopes + [scope]
+                else:
+                    scopes_i = scopes
+                r_scope = c2.selectbox("Applies to", scopes_i, index=scopes_i.index(scope),
+                                       format_func=_scope_label, key=f"{g}_scope_{i}")
+                pos = list(engine.RULE_POSITIONS)
+                r_pos = c3.selectbox("Where", pos, index=pos.index(r.get("position", "system")),
+                                     format_func=engine.RULE_POSITIONS.get,
+                                     key=f"{g}_pos_{i}")
+                drop = c4.checkbox("Remove", key=f"{g}_drop_{i}")
+                r_text = st.text_area(r["name"], r["text"], key=f"{g}_text_{i}", height=100)
+                if not drop:
+                    edited.append({"name": r["name"], "text": r_text, "position": r_pos,
+                                   "scope": r_scope, "on": r_on})
+
+        def save(new_rules):
+            db.update_dialogue(did, settings={"frame": frame, "rules": new_rules})
+            _bump(f"setup_{did}")
+            st.rerun()
+
+        if st.button("Save frame and rules", type="primary", key=f"{g}_save"):
+            save(edited)
+
+        st.markdown("**Add a rule**")
+        lib = db.list_rules(created_by=participant_id) if participant_id else []
+        tab_new, tab_lib = st.tabs(["Write a new one", f"From the library ({len(lib)})"])
+        with tab_new:
+            n_name = st.text_input("Name", key=f"{g}_nname")
+            n_text = st.text_area("Text", key=f"{g}_ntext", height=100)
+            c1, c2 = st.columns(2)
+            n_pos = c1.selectbox("Where", list(engine.RULE_POSITIONS),
+                                 format_func=engine.RULE_POSITIONS.get, key=f"{g}_npos")
+            n_scope = c2.selectbox("Applies to", scopes, format_func=_scope_label,
+                                   key=f"{g}_nscope")
+            keep = st.checkbox("Also save to the library", value=True, key=f"{g}_nkeep")
+            if st.button("Add rule", disabled=not (n_name.strip() and n_text.strip()),
+                         key=f"{g}_nadd"):
+                if keep and participant_id:
+                    db.save_rule({"name": n_name.strip(), "text": n_text,
+                                  "position": n_pos}, participant_id)
+                save(edited + [{"name": n_name.strip(), "text": n_text, "position": n_pos,
+                                "scope": n_scope, "on": True}])
+        with tab_lib:
+            if not lib:
+                st.caption("No saved rules yet.")
+            else:
+                pick = st.selectbox("Rule", [r["name"] for r in lib], key=f"{g}_lpick")
+                lr = next(r for r in lib if r["name"] == pick)
+                st.code(lr["text"], language=None, wrap_lines=True)
+                l_scope = st.selectbox("Applies to", scopes, format_func=_scope_label,
+                                       key=f"{g}_lscope")
+                if st.button("Add rule", key=f"{g}_ladd"):
+                    save(edited + [{"name": lr["name"], "text": lr["text"],
+                                    "position": lr.get("position", "system"),
+                                    "scope": l_scope, "on": True}])
+        st.caption("Unsaved edits above are kept when you add a rule.")
+
+    utils = [a for a in agents if a["kind"] == "utility"]
+    if utils:
+        with st.expander("Observer and Summarizer instructions"):
+            g = _gkey(f"utils_{did}")
+            new_agents = []
+            for a in agents:
+                if a["kind"] != "utility":
+                    new_agents.append(a)
+                    continue
+                st.markdown(f"**{a['name']}**")
+                p = st.text_area("Persona (system prompt)", a["persona"], height=220,
+                                 key=f"{g}_{a['name']}_p")
+                upd = dict(a, persona=p)
+                if a["name"] == engine.DEFAULT_SUMMARIZER_NAME:
+                    upd["instructions"] = st.text_area(
+                        "What to report (end of its message)",
+                        a.get("instructions") or engine.DEFAULT_SUMMARY_INSTRUCTIONS,
+                        height=220, key=f"{g}_{a['name']}_i")
+                new_agents.append(upd)
+            c1, c2 = st.columns(2)
+            if c1.button("Save instructions", type="primary", key=f"{g}_save"):
+                db.update_dialogue(did, agents=new_agents)
+                _bump(f"utils_{did}")
+                st.rerun()
+            if c2.button("Reset to defaults", key=f"{g}_reset"):
+                defaults = {engine.DEFAULT_MODERATOR_NAME: engine.default_moderator(),
+                            engine.DEFAULT_SUMMARIZER_NAME: engine.default_summarizer()}
+                db.update_dialogue(did, agents=[
+                    defaults.get(a["name"], a) if a["kind"] == "utility" else a
+                    for a in agents])
+                _bump(f"utils_{did}")
+                st.rerun()
+
+
+# ---------------------------------------------------------------------------
 # PAGE: AGENT LIBRARY
 # ---------------------------------------------------------------------------
 
 def page_library(db, participant):
-    st.subheader("Agent library")
+    st.subheader("Library")
+    tab_rules, tab_agents = st.tabs(["Rules", "Perspectives"])
+    with tab_rules:
+        page_rules(db, participant)
+    with tab_agents:
+        page_agents(db, participant)
+
+
+def page_rules(db, participant):
+    st.caption("Rules you can add to any dialogue from its Frame and rules panel. "
+               "A dialogue keeps its own copy, so editing a rule here doesn't "
+               "change dialogues that already use it.")
+    g = _gkey("rulelib")
+    for r in db.list_rules(created_by=participant["id"]):
+        with st.expander(f"**{r['name']}** · {engine.RULE_POSITIONS.get(r.get('position'), '')}"):
+            name = st.text_input("Name", r["name"], key=f"{g}_{r['id']}_n")
+            text = st.text_area("Text", r["text"], key=f"{g}_{r['id']}_t", height=120)
+            pos = list(engine.RULE_POSITIONS)
+            where = st.selectbox("Where", pos, index=pos.index(r.get("position", "system")),
+                                 format_func=engine.RULE_POSITIONS.get,
+                                 key=f"{g}_{r['id']}_p")
+            c1, c2 = st.columns([1, 4])
+            if c1.button("Save", key=f"{g}_{r['id']}_s"):
+                db.save_rule({"name": name, "text": text, "position": where},
+                             participant["id"], rule_id=r["id"])
+                _bump("rulelib")
+                st.rerun()
+            if c2.button("Delete", key=f"{g}_{r['id']}_d"):
+                db.delete_rule(r["id"])
+                _bump("rulelib")
+                st.rerun()
+    st.markdown("**New rule**")
+    name = st.text_input("Name", key=f"{g}_new_n")
+    text = st.text_area("Text", key=f"{g}_new_t", height=120,
+                        help="Can use {name}, {participants} and {question}.")
+    where = st.selectbox("Where", list(engine.RULE_POSITIONS),
+                         format_func=engine.RULE_POSITIONS.get, key=f"{g}_new_p")
+    if st.button("Save rule", disabled=not (name.strip() and text.strip())):
+        db.save_rule({"name": name.strip(), "text": text, "position": where},
+                     participant["id"])
+        _bump("rulelib")
+        st.rerun()
+
+
+def page_agents(db, participant):
     agents = db.list_agents(created_by=participant["id"])
     if not agents:
-        st.info("No saved agents yet. They're saved automatically when you start a dialogue.")
+        st.info("No saved perspectives yet. Generated ones are saved when you start a dialogue.")
         return
 
     st.caption(f"{len(agents)} saved.")
@@ -1071,7 +1406,7 @@ def main():
                 st.caption("Top-level secret keys currently visible: "
                            + (", ".join(f"`{k}`" for k in keys) if keys else "*none*"))
         dialogues = db.list_dialogues(created_by=participant["id"])
-        options = ["＋ New dialogue"] + [d["title"] for d in dialogues] + ["Agent library"]
+        options = ["＋ New dialogue"] + [d["title"] for d in dialogues] + ["Library"]
         current = 0
         if dialogue_id:
             for i, d in enumerate(dialogues):
@@ -1083,7 +1418,7 @@ def main():
         if dialogue_id:
             del st.query_params["d"]
         page_new_dialogue(db, participant)
-    elif choice == "Agent library":
+    elif choice == "Library":
         page_library(db, participant)
     else:
         chosen = next(d for d in dialogues if d["title"] == choice)
