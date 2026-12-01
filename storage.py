@@ -89,6 +89,11 @@ class Storage:
     def list_rules(self, created_by=None): raise NotImplementedError
     def delete_rule(self, rule_id): raise NotImplementedError
 
+    # -- saved rounds: {id, name, text, created_by, created_at} --
+    def save_round(self, rnd, created_by, round_id=None): raise NotImplementedError
+    def list_rounds(self, created_by=None): raise NotImplementedError
+    def delete_round(self, round_id): raise NotImplementedError
+
 
 # ---------------------------------------------------------------------------
 # LOCAL JSON
@@ -102,7 +107,7 @@ class JsonStorage(Storage):
 
     def __init__(self, root="./data"):
         self.root = root
-        for sub in ("participants", "agents", "dialogues", "turns", "rules"):
+        for sub in ("participants", "agents", "dialogues", "turns", "rules", "rounds"):
             os.makedirs(os.path.join(root, sub), exist_ok=True)
 
     # -- helpers --
@@ -313,6 +318,26 @@ class JsonStorage(Storage):
         except FileNotFoundError:
             return False
 
+    # -- rounds --
+    def save_round(self, rnd, created_by, round_id=None):
+        rid = round_id or rnd.get("id") or new_id()
+        old = self._read("rounds", rid) or {}
+        rec = {"id": rid, "name": rnd["name"], "text": rnd["text"],
+               "created_by": created_by, "created_at": old.get("created_at") or now()}
+        return self._write("rounds", rec)
+
+    def list_rounds(self, created_by=None):
+        out = [r for r in self._read_all("rounds")
+               if created_by is None or r["created_by"] == created_by]
+        return sorted(out, key=lambda r: r["name"].lower())
+
+    def delete_round(self, round_id):
+        try:
+            os.remove(self._path("rounds", round_id))
+            return True
+        except FileNotFoundError:
+            return False
+
 
 # ---------------------------------------------------------------------------
 # POSTGRES
@@ -391,6 +416,13 @@ CREATE TABLE IF NOT EXISTS rules (
     name            TEXT NOT NULL,
     text            TEXT NOT NULL,
     position        TEXT NOT NULL DEFAULT 'system',
+    created_by      UUID,
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS rounds (
+    id              UUID PRIMARY KEY,
+    name            TEXT NOT NULL,
+    text            TEXT NOT NULL,
     created_by      UUID,
     created_at      TIMESTAMPTZ NOT NULL DEFAULT now()
 );
@@ -657,6 +689,34 @@ class PostgresStorage(Storage):
     def delete_rule(self, rule_id):
         with self._conn() as c, c.cursor() as cur:
             cur.execute("DELETE FROM rules WHERE id = %s", (rule_id,))
+            deleted = cur.rowcount > 0
+            c.commit()
+        return deleted
+
+    # -- rounds --
+    def save_round(self, rnd, created_by, round_id=None):
+        rid = round_id or rnd.get("id") or new_id()
+        with self._conn() as c, c.cursor() as cur:
+            cur.execute(
+                """INSERT INTO rounds (id, name, text, created_by) VALUES (%s,%s,%s,%s)
+                   ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, text = EXCLUDED.text
+                   RETURNING *""", (rid, rnd["name"], rnd["text"], created_by))
+            row = cur.fetchone()
+            c.commit()
+        return self._clean(row)
+
+    def list_rounds(self, created_by=None):
+        with self._conn() as c, c.cursor() as cur:
+            if created_by is None:
+                cur.execute("SELECT * FROM rounds ORDER BY lower(name)")
+            else:
+                cur.execute("SELECT * FROM rounds WHERE created_by = %s ORDER BY lower(name)",
+                            (created_by,))
+            return [self._clean(r) for r in cur.fetchall()]
+
+    def delete_round(self, round_id):
+        with self._conn() as c, c.cursor() as cur:
+            cur.execute("DELETE FROM rounds WHERE id = %s", (round_id,))
             deleted = cur.rowcount > 0
             c.commit()
         return deleted

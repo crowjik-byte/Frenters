@@ -1355,7 +1355,7 @@ DEFAULT_SUMMARIZER_DESCRIPTION = (
     "unresolved. Useful for taking stock of a long dialogue."
 )
 
-DEFAULT_SUMMARY_INSTRUCTIONS = """Write a neutral, structured summary covering:
+EVALUATIVE_SUMMARY_INSTRUCTIONS = """Write a neutral, structured summary covering:
 
 1. Each perspective agent's core position, in one or two sentences each.
    Human participants are not summarized this way -- report their
@@ -1392,6 +1392,68 @@ DEFAULT_SUMMARY_INSTRUCTIONS = """Write a neutral, structured summary covering:
 
 Be concise and neutral -- don't argue for any position yourself, just report
 what happened in the exchange.""".strip()
+
+# Rules that apply in every summary mode. They exist because of observed
+# failures (see dialogue-performance-observations.md, entry 3): summaries
+# invented consensus, credited points to the wrong participant, and invented
+# a disagreement -- each time imposing a tidier structure than the dialogue had.
+SUMMARY_ATTRIBUTION_RULES = """Attribution rules, which apply to everything you write:
+- Name who said each point. Where it helps, add a short exact quote.
+- Write "all", "both" or "everyone" only if you can name each participant
+  and each one actually said it. Otherwise name the ones who did.
+- When participants split, give each position and who holds it. Do not
+  merge them into one position or average them.
+- Mark points that only one participant made, e.g. "(only X)".
+- Do not report a disagreement unless the participants' stated positions
+  actually conflict. Different emphasis is not disagreement.
+- If something is unclear in the transcript, say so rather than smoothing it."""
+
+DEFAULT_SUMMARY_INSTRUCTIONS = """Summarize what the panel said, in two parts.
+
+PART 1 -- THE ANSWER. Give the panel's answer to the question, in the form
+the question asks for. If the question sets tasks, answer each task in
+turn. Where the panel split on part of the answer, give each position and
+who holds it rather than choosing one.
+
+PART 2 -- WHERE THINGS STAND.
+- Main points of agreement.
+- Main points of disagreement: what each side holds, and what (if anyone
+  said) would settle it.
+- Main open questions: what was raised and left unresolved.
+
+Report the exchange; don't argue for any position yourself.
+
+""" + SUMMARY_ATTRIBUTION_RULES
+
+STANDING_SUMMARY_INSTRUCTIONS = """Summarize where the dialogue stands, under three headings:
+- Main points of agreement.
+- Main points of disagreement: what each side holds, and what (if anyone
+  said) would settle it.
+- Main open questions: what was raised and left unresolved.
+
+Keep it short. Report the exchange; don't argue for any position yourself.
+
+""" + SUMMARY_ATTRIBUTION_RULES
+
+SUMMARY_MODES = {
+    "default": "As set for this dialogue (answer + agreement / disagreement / open questions)",
+    "standing": "Agreement, disagreement and open questions only",
+    "evaluate": "Evaluate the exchange (rhetorical vs logical force, unearned deference…)",
+}
+
+
+def summary_instructions(summarizer, mode="default"):
+    if mode == "standing":
+        return STANDING_SUMMARY_INSTRUCTIONS
+    if mode == "evaluate":
+        return EVALUATIVE_SUMMARY_INSTRUCTIONS + "\n\n" + SUMMARY_ATTRIBUTION_RULES
+    own = (summarizer or {}).get("instructions")
+    # Dialogues created before this change carry the old evaluative text as
+    # their default; treat that as "not customized".
+    if not own or own.strip() == EVALUATIVE_SUMMARY_INSTRUCTIONS.strip():
+        return DEFAULT_SUMMARY_INSTRUCTIONS
+    return own
+
 
 SHORT_SUMMARY_INSTRUCTIONS = """Write a short, scannable summary. Favor brevity over completeness -- this
 is for someone skimming, not reading closely. Use these four sections, each
@@ -2540,12 +2602,11 @@ def run_observer_turn(observer, question, turns, humans=(), agents=None,
 
 def run_summarizer_turn(summarizer, question, turns, humans=(), agents=None,
                         model=DEFAULT_SESSION_MODEL, settings=None, effort=None,
-                        reasoning=None):
+                        reasoning=None, mode="default"):
     """The Summarizer, with its own (editable) persona and checklist.
     Returns (text, context)."""
     user = build_summary_prompt(question, turns, agents=agents, humans=humans,
-                                instructions=summarizer.get("instructions")
-                                or DEFAULT_SUMMARY_INSTRUCTIONS)
+                                instructions=summary_instructions(summarizer, mode))
     system, user, names = _with_utility_rules(summarizer, agents, question, humans,
                                               settings, summarizer["persona"], user)
     r = call_model_full(model, system, user, max_tokens=settings_max_tokens(settings),
@@ -2642,3 +2703,179 @@ def dialogue_markdown(d, turns):
 def dialogue_json(d, turns):
     return json.dumps({"dialogue": d, "turns": turns}, indent=2, ensure_ascii=False,
                       default=str)
+
+
+
+# ---------------------------------------------------------------------------
+# SAVED ROUNDS
+#
+# A round is a message sent to every perspective participant at once. The
+# built-in ones are deliberately plain: no wording against failures that
+# haven't been seen yet in practice.
+# ---------------------------------------------------------------------------
+
+BUILTIN_ROUNDS = [
+    {"name": "Crux round",
+     "text": ("Crux round. Name the one claim made by another participant that you "
+              "most disagree with. Quote it and say whose it is. Say what would "
+              "settle the disagreement. Then respond to it.")},
+]
+
+
+# ---------------------------------------------------------------------------
+# COMBINING PERSPECTIVES
+#
+# Incompatibility belongs to claims, not to labels. The check lists the
+# specific claims where the perspectives pull apart; the person decides
+# what the combined participant holds. No verdict on whole traditions.
+# ---------------------------------------------------------------------------
+
+COMBINE_CHECK_PROMPT = """You are helping design one dialogue participant that combines several perspectives.
+
+The dialogue question is: "{question}"
+
+The perspectives to combine:
+{items}
+
+List the specific claims, relevant to this question, on which these perspectives conflict
+or pull against each other. Work at the level of claims, never of whole traditions or labels:
+two perspectives can share no conflict at the level of method or practice and still conflict
+on one specific claim, or conflict directly on a core thesis. If there are no real conflicts,
+return an empty list -- do not invent any.
+
+For each conflict give:
+- "topic": a few words naming what the claims are about
+- "kind": "direct" (both cannot be held) or "tension" (both can be held, uneasily)
+- "positions": one entry per perspective involved: {{"perspective": name, "claim": one sentence}}
+
+Return JSON only: {{"conflicts": [...], "note": one or two sentences on how the perspectives relate overall, or ""}}"""
+
+
+def check_combination(question, items, model=None, max_tokens=DEFAULT_GENERATOR_MAX_TOKENS):
+    """items: [{"name","note"}]. Returns {"conflicts": [...], "note": str}."""
+    if model is None:
+        model = PERSPECTIVE_GENERATOR_MODEL
+    listing = "\n".join(f"- {i['name']}" + (f": {i['note']}" if i.get("note") else "")
+                        for i in items)
+    parsed = _json_call(model, "", COMBINE_CHECK_PROMPT.format(question=question, items=listing),
+                        max_tokens, None, "Combination check")
+    conflicts = parsed.get("conflicts") if isinstance(parsed, dict) else None
+    if not isinstance(conflicts, list):
+        raise ValueError(f"Combination check returned no conflict list: {parsed!r}")
+    return {"conflicts": conflicts, "note": parsed.get("note", "") or ""}
+
+
+def combination_spec(items, conflicts=(), choices=None, primary=None):
+    """
+    The note the persona writer gets for a combined participant. `choices`
+    maps conflict index -> a perspective name (keep its claim), "open"
+    (hold undecided) or "drop". The persona is told to state its choices
+    openly, so a hybrid nobody holds isn't passed off as an existing tradition.
+    """
+    choices = choices or {}
+    names = [i["name"] for i in items]
+    lines = [f"A COMBINED participant, built from: {', '.join(names)}."]
+    for i in items:
+        if i.get("note"):
+            lines.append(f"  {i['name']}: {i['note']}")
+    if primary and primary in names:
+        others = [n for n in names if n != primary]
+        lines.append(f"Primary perspective: {primary}. Used as lenses: {', '.join(others)}.")
+    else:
+        lines.append("No primary perspective: they carry equal weight.")
+    kept, held, dropped = [], [], []
+    for idx, c in enumerate(conflicts):
+        ch = choices.get(idx, "open")
+        claims = {p.get("perspective"): p.get("claim") for p in c.get("positions", [])}
+        if ch == "drop":
+            dropped.append(c.get("topic", "?"))
+        elif ch == "open" or ch not in claims:
+            held.append(f"{c.get('topic', '?')}: undecided between "
+                        + "; ".join(f"{k} ('{v}')" for k, v in claims.items()))
+        else:
+            kept.append(f"{c.get('topic', '?')}: holds {ch}'s claim ('{claims[ch]}')")
+    if kept:
+        lines.append("Where they conflict, it holds: " + " | ".join(kept))
+    if held:
+        lines.append("Left open, as live questions it hasn't decided: " + " | ".join(held))
+    if dropped:
+        lines.append("Set aside entirely (the persona takes no position): " + ", ".join(dropped))
+    lines.append("The persona must say openly that it is a combination, and state what it "
+                 "holds, what it leaves open and what it set aside. It must not present "
+                 "itself as an existing tradition.")
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# ISSUE MAP: the side panel of agreement, disagreement and open questions
+# ---------------------------------------------------------------------------
+
+ISSUE_MAP_PROMPT = """Below is a transcript of a dialogue about one question. Map where the participants stand.
+
+The question: "{question}"
+Participants (not humans): {participants}
+
+Return JSON only:
+{{
+ "agreements": [{{"point": str, "who": [names], "quotes": [{{"speaker": name, "quote": exact text}}]}}],
+ "disagreements": [{{"point": str,
+                    "type": "factual" | "value" | "definitional" | "scope" | "challenge_to_the_question",
+                    "positions": [{{"speaker": name, "position": str, "quote": exact text}}],
+                    "apparent_only": bool, "term": str}}],
+ "open_questions": [{{"question": str, "raised_by": [names]}}]
+}}
+
+Rules:
+- Every quote is copied exactly from that speaker's own turns, short (under 25 words).
+- List an agreement only for the participants who each actually said it; name exactly those.
+- List a disagreement only where stated positions actually conflict. Different emphasis is not
+  disagreement. Set apparent_only true if it seems to come from using a term differently, and
+  name the term.
+- Airtime is not importance.
+- "The question is posed wrong / presupposes something" is a real disagreement type when raised.
+- An open question is something raised and left unresolved, not a question you would ask.
+- Keep each list to the most important items (at most 8 each).
+
+TRANSCRIPT:
+{transcript}
+"""
+
+
+def _norm(t):
+    return " ".join(str(t).lower().replace("’", "'").replace("“", '"').replace("”", '"').split())
+
+
+def verify_quotes(issue_map, turns):
+    """Mark each quote verified if it appears in that speaker's turns. A
+    cheap check on misattribution, the failure seen in summaries."""
+    by_speaker = {}
+    for t in turns:
+        by_speaker.setdefault(t["speaker"], []).append(_norm(t["body"]))
+
+    def ok(speaker, quote):
+        q = _norm(quote).strip('"').strip()
+        return bool(q) and any(q in body for body in by_speaker.get(speaker, []))
+
+    for a in issue_map.get("agreements", []):
+        for q in a.get("quotes", []):
+            q["verified"] = ok(q.get("speaker"), q.get("quote", ""))
+    for d in issue_map.get("disagreements", []):
+        for p in d.get("positions", []):
+            p["verified"] = ok(p.get("speaker"), p.get("quote", ""))
+    return issue_map
+
+
+def map_dialogue(question, turns, agents, model=DEFAULT_SESSION_MODEL, max_tokens=None):
+    transcript = render_transcript(turns)
+    if not transcript:
+        raise ValueError("Nothing to map yet: the dialogue is empty.")
+    names = [a["name"] for a in perspective_agents(agents)]
+    prompt = ISSUE_MAP_PROMPT.format(question=question, participants=", ".join(names),
+                                     transcript=transcript)
+    parsed = _json_call(model, "", prompt, max_tokens or 12000, None, "Issue map")
+    if not isinstance(parsed, dict):
+        raise ValueError(f"Issue map returned {type(parsed).__name__}, not an object.")
+    for k in ("agreements", "disagreements", "open_questions"):
+        if not isinstance(parsed.get(k), list):
+            parsed[k] = []
+    return verify_quotes(parsed, turns)

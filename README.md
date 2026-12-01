@@ -62,6 +62,31 @@ is skipped.
   participant fails, your message is taken back out of the transcript and left
   in the box to retry. Rate-limit errors are retried once after a short pause.
 
+## Rounds, summaries and the map
+
+- **Saved rounds** (under the compose box): one click sends a saved message to
+  Everyone. Built in: the *Crux round* (each participant names the claim from
+  another participant it most disagrees with, quotes it, says what would settle
+  it, and responds). Add or edit rounds in *Library → Rounds*.
+- **Summarizer**: by default it answers the question in the form the question
+  asks for, then lists the main points of agreement, disagreement and open
+  questions. Every point is attributed by name; splits are shown as splits;
+  points only one participant made are marked. Other modes, chosen next to
+  *Ask the Summarizer*: agreement/disagreement/open questions only, or the old
+  evaluation of the exchange. Its instructions remain editable per dialogue.
+- **Map of agreement and disagreement**: a toggle under the dialogue title opens
+  a side panel, updated when you press *Update map*. Each entry carries quotes;
+  a quote not found in that speaker's turns is flagged.
+
+## Combining perspectives
+
+When choosing perspectives (and in *Bring in another participant*), *Combine
+perspectives into one participant* merges two or more picked ones. *Check where
+they conflict* lists the specific claims that conflict; for each you keep one
+side's claim, hold it open, or drop it, and choose a primary perspective. The
+combined participant's persona states openly what it holds, leaves open and set
+aside.
+
 ## Managing dialogues
 
 *Manage dialogues* in the sidebar lists every dialogue with an overview

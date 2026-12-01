@@ -150,7 +150,7 @@ def render_model_sidebar():
         return
     model_picker("Model for building the slate", "gen_model",
                  help="Sweep, choosing, writing personas, recommending perspectives.")
-    model_picker("Model for the Observer and Summarizer", "dialogue_model",
+    model_picker("Model for the Observer, Summarizer and map", "dialogue_model",
                  help="Also used by any participant left on “(dialogue model)” "
                       "in a dialogue's Models panel. Each turn records which "
                       "model wrote it.")
@@ -511,6 +511,90 @@ def pick_names(key, candidates=None, library=None, preselected=(), allow_free=Tr
     return picked
 
 
+def combine_widget(key, question, candidates=None, library=None):
+    """Merge two or more picked perspectives into one participant. The merged
+    one becomes a hand-added entry whose note tells the persona writer what
+    it holds, what it leaves open and what it sets aside."""
+    picked = st.session_state.get(f"_picked_{key}", [])
+    if len(picked) < 2:
+        return
+    with st.expander("Combine perspectives into one participant"):
+        g = _gkey(f"comb_{key}")
+        sel = st.multiselect("Perspectives to combine", picked, key=f"{g}_sel")
+        if len(sel) < 2:
+            st.caption("Pick two or more.")
+            return
+        notes = {c["name"]: c.get("note", "") for c in (candidates or [])}
+        notes.update({a["name"]: a.get("description", "") for a in (library or [])})
+        notes.update(st.session_state.get(f"_freenotes_{key}", {}))
+        items = [{"name": n, "note": notes.get(n, "")} for n in sel]
+        new_name = st.text_input("Name for the combined participant",
+                                 value="_and_".join(sel)[:60], key=f"{g}_name")
+        primary = st.selectbox("Primary perspective", ["(none: equal weight)"] + sel,
+                               key=f"{g}_primary",
+                               help="The others become lenses it uses.")
+        primary = None if primary.startswith("(") else primary
+        check_key = f"_combcheck_{key}"
+        check = st.session_state.get(check_key)
+        if check and check.get("sel") != sel:
+            check = None
+
+        c1, c2 = st.columns(2)
+        if c1.button("Check where they conflict", key=f"{g}_check"):
+            with st.spinner("Checking…"):
+                try:
+                    res = engine.check_combination(question, items, model=gen_model())
+                    st.session_state[check_key] = dict(res, sel=list(sel))
+                except Exception as e:
+                    st.session_state["error"] = "Check failed: " + engine.describe_error(e)
+            st.rerun()
+
+        choices = {}
+        if check:
+            if check.get("note"):
+                st.caption(check["note"])
+            if not check["conflicts"]:
+                st.success("No conflicting claims found.")
+            for i, cf in enumerate(check["conflicts"]):
+                st.markdown(f"**{cf.get('topic', '')}** · {cf.get('kind', '')}")
+                for p in cf.get("positions", []):
+                    st.markdown(f"- {p.get('perspective')}: {p.get('claim')}")
+                opts = ([p.get("perspective") for p in cf.get("positions", [])]
+                        + ["open", "drop"])
+                labels = {"open": "Hold it open (undecided)", "drop": "Drop it"}
+                choices[i] = st.radio(
+                    "Keep", opts, index=len(opts) - 2, horizontal=True,
+                    key=f"{g}_ch_{i}",
+                    format_func=lambda o: labels.get(o, f"Keep {o}'s claim"))
+
+        def apply(spec):
+            name = new_name.strip().replace(" ", "_")
+            if not name or name in [p for p in picked if p not in sel]:
+                st.session_state["error"] = "The combined participant needs a new, unused name."
+                st.rerun()
+            new_picked = [p for p in picked if p not in sel] + [name]
+            st.session_state[f"_picked_{key}"] = new_picked
+            # The picker's own widgets still hold the old selection and would
+            # re-add the sources on the next run; clear them too.
+            for n in sel:
+                st.session_state.pop(f"{key}_c_{n}", None)
+            if f"{key}_lib" in st.session_state:
+                st.session_state[f"{key}_lib"] = [n for n in st.session_state[f"{key}_lib"]
+                                                  if n not in sel]
+            st.session_state.setdefault(f"_freenotes_{key}", {})[name] = spec
+            st.session_state.pop(check_key, None)
+            _bump(f"comb_{key}")
+            st.rerun()
+
+        if check and c2.button("Combine with these choices", type="primary", key=f"{g}_go"):
+            apply(engine.combination_spec(items, check["conflicts"], choices, primary))
+        if not check and c2.button("Combine without checking", key=f"{g}_go_open",
+                                   help="Any conflicts are held open rather than resolved."):
+            apply(engine.combination_spec(items, (), {}, primary)
+                  + "\nWhere these perspectives conflict, hold the conflict open "
+                    "rather than resolving it.")
+
+
 def picked_with_notes(key, picked, candidates=None):
     """Names paired with whatever note is known for them, for the persona writer."""
     notes = {c["name"]: c.get("note", "") for c in (candidates or [])}
@@ -711,6 +795,8 @@ def page_new_dialogue(db, participant):
             st.divider()
             picked = pick_names("slate", candidates=sweep["candidates"], library=library,
                                 preselected=choice["chosen"], label="Agreed slate")
+            combine_widget("slate", question, sweep["candidates"], library)
+            picked = st.session_state["_picked_slate"]
 
             c1, c2 = st.columns([1, 3])
             if c1.button("Write personas", type="primary", disabled=len(picked) < 1):
@@ -877,6 +963,92 @@ def _final_step(db, participant, question, slots, slate, library, sweep=None, ch
 EVERYONE_LABEL = "Everyone"
 
 
+def all_rounds(db, participant_id):
+    """Built-in rounds plus saved ones; a saved round with a built-in's name
+    replaces it."""
+    saved = db.list_rounds(created_by=participant_id) if participant_id else []
+    names = {r["name"] for r in saved}
+    return [r for r in engine.BUILTIN_ROUNDS if r["name"] not in names] + saved
+
+
+def _dispatch(db, d, agents, humans, speaker_name, participant_id, addressee, body,
+              blind=False, search=False, keep_text=None):
+    """Append the human's turn, get the reply or replies, save them. Shared by
+    Send and by saved rounds."""
+    dialogue_id = d["id"]
+    everyone = addressee == EVERYONE_LABEL
+    # Append the human's turn FIRST, then invoke -- never both feed the
+    # same text to the agent. If every call fails, the turn is taken
+    # back out and the text returned to the box, so a retry doesn't
+    # leave duplicates in the transcript.
+    human_turn = db.append_turn(dialogue_id, speaker_name, body.strip(),
+                                addressee=addressee, author_id=participant_id)
+    if everyone:
+        targets = [a for a in agents if a["kind"] == "perspective"]
+    else:
+        t0 = engine.find_agent(agents, addressee)
+        targets = [t0] if t0 else []   # a human addressee invokes nothing
+
+    if targets:
+        dm = dialogue_model()
+        settings = d.get("settings") or engine.default_settings()
+        snapshot = [engine.make_turn(t["speaker"], t["body"], t.get("addressee"))
+                    for t in db.list_turns(dialogue_id)]
+        ref_text = (d.get("reference") or {}).get("text")
+
+        def run(target):
+            return _run_target(target, d, agents, snapshot, humans, dm, settings,
+                               ref_text, blind=blind and target["kind"] == "perspective",
+                               search=search and target["kind"] == "perspective")
+
+        label = (f"Asking {len(targets)} participants…" if len(targets) > 1
+                 else f"{targets[0]['name']} is {'searching and ' if search else ''}"
+                      f"thinking…")
+        results = {}
+        with st.spinner(label):
+            if len(targets) == 1:
+                try:
+                    results[targets[0]["name"]] = run(targets[0])
+                except Exception as e:
+                    results[targets[0]["name"]] = e
+            else:
+                from concurrent.futures import ThreadPoolExecutor
+                with ThreadPoolExecutor(max_workers=len(targets)) as pool:
+                    futs = {t["name"]: pool.submit(run, t) for t in targets}
+                for name, f in futs.items():
+                    try:
+                        results[name] = f.result()
+                    except Exception as e:
+                        results[name] = e
+
+        errors, ok = [], 0
+        for t in targets:   # roster order, whatever order they finished in
+            r = results[t["name"]]
+            if isinstance(r, Exception):
+                errors.append(f"**{t['name']}** failed to respond:\n\n"
+                              f"{engine.describe_error(r)}")
+            else:
+                reply, ctx = r
+                db.append_turn(dialogue_id, t["name"], reply,
+                               model=ctx["model"], context=ctx)
+                ok += 1
+        if not ok:
+            db.delete_turn(dialogue_id, human_turn["id"])
+            st.session_state["_compose_restore"] = body
+            errors.append("Your message was taken back out of the transcript "
+                          "and is still in the box, so you can retry.")
+        if errors:
+            st.session_state["turn_error"] = "\n\n---\n\n".join(errors)
+
+    if keep_text and keep_text.strip() and "_compose_restore" not in st.session_state:
+        st.session_state["_compose_restore"] = keep_text
+    _bump("compose")
+    _bump("search")
+    _bump("blind")
+    st.rerun()
+
+
+
 def _run_target(target, d, agents, turns, humans, dm, settings, ref_text,
                 blind=False, search=False):
     """One reply from one participant. Returns (text, context)."""
@@ -896,6 +1068,78 @@ def _run_target(target, d, agents, turns, humans, dm, settings, ref_text,
 
 
 def page_dialogue(db, dialogue_id, speaker_name, participant_id=None, can_share=False):
+    if can_share and st.session_state.get("_map_on"):
+        main, side = st.columns([5, 2], gap="large")
+        with side:
+            render_map_panel(db, dialogue_id)
+        with main:
+            _page_dialogue_body(db, dialogue_id, speaker_name, participant_id, can_share)
+    else:
+        _page_dialogue_body(db, dialogue_id, speaker_name, participant_id, can_share)
+
+
+def render_map_panel(db, dialogue_id):
+    d = db.get_dialogue(dialogue_id)
+    turns = db.list_turns(dialogue_id)
+    settings = d.get("settings") or engine.default_settings()
+    m = settings.get("issue_map")
+    st.markdown("#### Where things stand")
+    if m:
+        since = len(turns) - m.get("turn_count", 0)
+        st.caption(f"Mapped after {m.get('turn_count', 0)} turns, "
+                   f"{engine.model_label(m['model'])}"
+                   + (f" · {since} new turn{'s' if since != 1 else ''} since" if since > 0 else ""))
+    if st.button("Update map" if m else "Map this dialogue", disabled=not turns,
+                 key=f"map_btn_{dialogue_id}"):
+        with st.spinner("Mapping…"):
+            try:
+                model = dialogue_model()
+                mp = engine.map_dialogue(d["question"], turns, d["agents"], model=model)
+                settings = dict(settings, issue_map={"map": mp, "turn_count": len(turns),
+                                                     "model": model})
+                db.update_dialogue(dialogue_id, settings=settings)
+            except Exception as e:
+                st.session_state["turn_error"] = "Map failed:\n\n" + engine.describe_error(e)
+        st.rerun()
+    if not m:
+        st.caption("A map of agreement, disagreement and open questions, with quotes. "
+                   "Updated when you ask, not every turn.")
+        return
+    mp = m["map"]
+
+    def quote_line(speaker, quote, verified):
+        flag = "" if verified else " ⚠️ *not found in that speaker's turns*"
+        return f"- **{speaker}**: “{quote}”{flag}"
+
+    st.markdown("**Agreement**")
+    if not mp.get("agreements"):
+        st.caption("None mapped.")
+    for a in mp.get("agreements", []):
+        with st.expander(f"{a.get('point', '')} — {', '.join(a.get('who', []))}"):
+            for q in a.get("quotes", []):
+                st.markdown(quote_line(q.get("speaker"), q.get("quote", ""), q.get("verified")))
+    st.markdown("**Disagreement**")
+    if not mp.get("disagreements"):
+        st.caption("None mapped.")
+    for x in mp.get("disagreements", []):
+        tag = x.get("type", "")
+        if x.get("apparent_only"):
+            tag += f"; may be apparent only (“{x.get('term', '')}”)"
+        with st.expander(f"{x.get('point', '')}" + (f" · {tag}" if tag else "")):
+            for p in x.get("positions", []):
+                st.markdown(f"- **{p.get('speaker')}**: {p.get('position', '')}")
+                if p.get("quote"):
+                    st.caption(("" if p.get("verified") else "⚠️ not found in their turns · ")
+                               + f"“{p['quote']}”")
+    st.markdown("**Open questions**")
+    if not mp.get("open_questions"):
+        st.caption("None mapped.")
+    for q in mp.get("open_questions", []):
+        who = ", ".join(q.get("raised_by", []))
+        st.markdown(f"- {q.get('question', '')}" + (f" *({who})*" if who else ""))
+
+
+def _page_dialogue_body(db, dialogue_id, speaker_name, participant_id=None, can_share=False):
     d = db.get_dialogue(dialogue_id)
     if not d:
         st.error("No dialogue at that link.")
@@ -909,6 +1153,10 @@ def page_dialogue(db, dialogue_id, speaker_name, participant_id=None, can_share=
 
     st.subheader(d["title"])
     st.caption(d["question"])
+    if can_share:
+        st.toggle("Map of agreement and disagreement", key="_map_on",
+                  help="A side panel of where participants agree, disagree, and what's "
+                       "still open, with quotes. Updated when you ask.")
     render_roster(agents)
     if d.get("selection"):
         with st.expander("Expected tensions"):
@@ -1006,97 +1254,55 @@ def page_dialogue(db, dialogue_id, speaker_name, participant_id=None, can_share=
              "decides whether to use it. Off again after you send. Not available "
              "for the Observer or Summarizer, or for DeepSeek.")
 
-    c1, c2, c3 = st.columns([1, 1, 2])
-
+    c1, c2 = st.columns([1, 1])
     if c1.button("Send", type="primary", disabled=not body.strip()):
-        # Append the human's turn FIRST, then invoke -- never both feed the
-        # same text to the agent. If every call fails, the turn is taken
-        # back out and the text returned to the box, so a retry doesn't
-        # leave duplicates in the transcript.
-        human_turn = db.append_turn(dialogue_id, speaker_name, body.strip(),
-                                    addressee=addressee, author_id=participant_id)
-        if everyone:
-            targets = [a for a in agents if a["kind"] == "perspective"]
-        else:
-            t0 = engine.find_agent(agents, addressee)
-            targets = [t0] if t0 else []   # a human addressee invokes nothing
-
-        if targets:
-            dm = dialogue_model()
-            settings = d.get("settings") or engine.default_settings()
-            snapshot = [engine.make_turn(t["speaker"], t["body"], t.get("addressee"))
-                        for t in db.list_turns(dialogue_id)]
-            ref_text = (d.get("reference") or {}).get("text")
-
-            def run(target):
-                return _run_target(target, d, agents, snapshot, humans, dm, settings,
-                                   ref_text, blind=blind and target["kind"] == "perspective",
-                                   search=search and target["kind"] == "perspective")
-
-            label = (f"Asking {len(targets)} participants…" if len(targets) > 1
-                     else f"{targets[0]['name']} is {'searching and ' if search else ''}"
-                          f"thinking…")
-            results = {}
-            with st.spinner(label):
-                if len(targets) == 1:
-                    try:
-                        results[targets[0]["name"]] = run(targets[0])
-                    except Exception as e:
-                        results[targets[0]["name"]] = e
-                else:
-                    from concurrent.futures import ThreadPoolExecutor
-                    with ThreadPoolExecutor(max_workers=len(targets)) as pool:
-                        futs = {t["name"]: pool.submit(run, t) for t in targets}
-                    for name, f in futs.items():
-                        try:
-                            results[name] = f.result()
-                        except Exception as e:
-                            results[name] = e
-
-            errors, ok = [], 0
-            for t in targets:   # roster order, whatever order they finished in
-                r = results[t["name"]]
-                if isinstance(r, Exception):
-                    errors.append(f"**{t['name']}** failed to respond:\n\n"
-                                  f"{engine.describe_error(r)}")
-                else:
-                    reply, ctx = r
-                    db.append_turn(dialogue_id, t["name"], reply,
-                                   model=ctx["model"], context=ctx)
-                    ok += 1
-            if not ok:
-                db.delete_turn(dialogue_id, human_turn["id"])
-                st.session_state["_compose_restore"] = body
-                errors.append("Your message was taken back out of the transcript "
-                              "and is still in the box, so you can retry.")
-            if errors:
-                st.session_state["turn_error"] = "\n\n---\n\n".join(errors)
-
-        _bump("compose")
-        _bump("search")
-        _bump("blind")
-        st.rerun()
-
+        _dispatch(db, d, agents, humans, speaker_name, participant_id,
+                  addressee, body, blind, search)
     if c2.button("Refresh"):
         st.rerun()
 
-    if c3.button("Ask the Summarizer") and turns:
-        all_turns = [engine.make_turn(t["speaker"], t["body"], t.get("addressee"))
-                     for t in turns]
-        with st.spinner("Summarizing…"):
-            try:
-                summarizer = (engine.find_agent(agents, engine.DEFAULT_SUMMARIZER_NAME)
-                              or engine.default_summarizer())
-                summary, ctx = engine.run_summarizer_turn(
-                    summarizer, d["question"], all_turns, humans=humans, agents=agents,
-                    model=summarizer.get("model") or dialogue_model(),
-                    reasoning=summarizer.get("reasoning"),
-                    settings=d.get("settings") or engine.default_settings())
-                db.append_turn(dialogue_id, engine.DEFAULT_SUMMARIZER_NAME, summary,
-                               model=ctx["model"], context=ctx)
-            except Exception as e:
-                st.session_state["turn_error"] = f"Summarizer failed:\n\n{engine.describe_error(e)}"
-        st.rerun()
+    # --- saved rounds ---
+    perspectives_present = len([a for a in agents if a["kind"] == "perspective"]) > 1
+    if perspectives_present:
+        with st.expander("Saved rounds"):
+            rounds = all_rounds(db, participant_id)
+            names = [r["name"] for r in rounds]
+            pick = st.selectbox("Round", names, key=f"round_pick_{dialogue_id}")
+            rnd = next(r for r in rounds if r["name"] == pick)
+            st.caption(rnd["text"])
+            st.caption("Sent to Everyone. The two checkboxes above (without seeing the "
+                       "dialogue, web search) apply to it too. Edit or add rounds in "
+                       "Library → Rounds.")
+            if st.button("Send this round", key=f"round_send_{dialogue_id}"):
+                _dispatch(db, d, agents, humans, speaker_name, participant_id,
+                          EVERYONE_LABEL, rnd["text"], blind, search, keep_text=body)
+
+    # --- summarizer ---
+    if turns:
+        c1, c2 = st.columns([2, 1])
+        mode = c1.selectbox("Summary", list(engine.SUMMARY_MODES),
+                            format_func=engine.SUMMARY_MODES.get,
+                            key=f"sum_mode_{dialogue_id}", label_visibility="collapsed")
+        if c2.button("Ask the Summarizer"):
+            all_turns = [engine.make_turn(t["speaker"], t["body"], t.get("addressee"))
+                         for t in turns]
+            with st.spinner("Summarizing…"):
+                try:
+                    summarizer = (engine.find_agent(agents, engine.DEFAULT_SUMMARIZER_NAME)
+                                  or engine.default_summarizer())
+                    summary, ctx = engine.run_summarizer_turn(
+                        summarizer, d["question"], all_turns, humans=humans, agents=agents,
+                        model=summarizer.get("model") or dialogue_model(),
+                        reasoning=summarizer.get("reasoning"),
+                        settings=d.get("settings") or engine.default_settings(),
+                        mode=mode)
+                    ctx["summary_mode"] = mode
+                    db.append_turn(dialogue_id, engine.DEFAULT_SUMMARIZER_NAME, summary,
+                                   model=ctx["model"], context=ctx)
+                except Exception as e:
+                    st.session_state["turn_error"] = ("Summarizer failed:\n\n"
+                                                      + engine.describe_error(e))
+            st.rerun()
 
     # --- per-agent models ---
     if can_share:
@@ -1203,6 +1409,8 @@ def page_dialogue(db, dialogue_id, speaker_name, participant_id=None, can_share=
             st.divider()
             picked = pick_names(f"add_{dialogue_id}", candidates=cands, library=library,
                                 label="Add to this dialogue")
+            combine_widget(f"add_{dialogue_id}", d["question"], cands, library)
+            picked = st.session_state[f"_picked_add_{dialogue_id}"]
             if st.button("Write personas and add", disabled=not picked):
                 with st.spinner("Writing…"):
                     try:
@@ -1511,7 +1719,7 @@ def render_setup(db, d, participant_id):
                 if a["name"] == engine.DEFAULT_SUMMARIZER_NAME:
                     upd["instructions"] = st.text_area(
                         "What to report (end of its message)",
-                        a.get("instructions") or engine.DEFAULT_SUMMARY_INSTRUCTIONS,
+                        engine.summary_instructions(a),
                         height=220, key=f"{g}_{a['name']}_i")
                 new_agents.append(upd)
             c1, c2 = st.columns(2)
@@ -1535,9 +1743,11 @@ def render_setup(db, d, participant_id):
 
 def page_library(db, participant):
     st.subheader("Library")
-    tab_rules, tab_agents = st.tabs(["Rules", "Perspectives"])
+    tab_rules, tab_rounds, tab_agents = st.tabs(["Rules", "Rounds", "Perspectives"])
     with tab_rules:
         page_rules(db, participant)
+    with tab_rounds:
+        page_rounds(db, participant)
     with tab_agents:
         page_agents(db, participant)
 
@@ -1575,6 +1785,39 @@ def page_rules(db, participant):
         db.save_rule({"name": name.strip(), "text": text, "position": where},
                      participant["id"])
         _bump("rulelib")
+        st.rerun()
+
+
+def page_rounds(db, participant):
+    st.caption("A round is a message sent to every perspective participant at once, "
+               "from a dialogue's Saved rounds panel. Saving a round with a built-in "
+               "round's name replaces the built-in one.")
+    g = _gkey("roundlib")
+    saved = db.list_rounds(created_by=participant["id"])
+    saved_names = {r["name"] for r in saved}
+    for b in engine.BUILTIN_ROUNDS:
+        if b["name"] not in saved_names:
+            with st.expander(f"**{b['name']}** · built in"):
+                st.code(b["text"], language=None, wrap_lines=True)
+    for r in saved:
+        with st.expander(f"**{r['name']}**"):
+            name = st.text_input("Name", r["name"], key=f"{g}_{r['id']}_n")
+            text = st.text_area("Text", r["text"], key=f"{g}_{r['id']}_t", height=120)
+            c1, c2 = st.columns([1, 4])
+            if c1.button("Save", key=f"{g}_{r['id']}_s"):
+                db.save_round({"name": name, "text": text}, participant["id"], round_id=r["id"])
+                _bump("roundlib")
+                st.rerun()
+            if c2.button("Delete", key=f"{g}_{r['id']}_d"):
+                db.delete_round(r["id"])
+                _bump("roundlib")
+                st.rerun()
+    st.markdown("**New round**")
+    name = st.text_input("Name", key=f"{g}_new_n")
+    text = st.text_area("Text", key=f"{g}_new_t", height=120)
+    if st.button("Save round", disabled=not (name.strip() and text.strip())):
+        db.save_round({"name": name.strip(), "text": text}, participant["id"])
+        _bump("roundlib")
         st.rerun()
 
 
