@@ -75,11 +75,14 @@ class Storage:
     def get_dialogue(self, dialogue_id): raise NotImplementedError
     def list_dialogues(self, created_by=None): raise NotImplementedError
     def update_dialogue(self, dialogue_id, **fields): raise NotImplementedError
+    def delete_dialogue(self, dialogue_id): raise NotImplementedError
+    # `archived` is an ordinary field: update_dialogue(id, archived=True).
 
     # -- turns (append-only) --
     def append_turn(self, dialogue_id, speaker, body, addressee=None, author_id=None,
                     model=None, context=None): raise NotImplementedError
     def list_turns(self, dialogue_id): raise NotImplementedError
+    def delete_turn(self, dialogue_id, turn_id): raise NotImplementedError
 
     # -- rules library: {id, name, text, position, created_by, created_at} --
     def save_rule(self, rule, created_by, rule_id=None): raise NotImplementedError
@@ -215,7 +218,9 @@ class JsonStorage(Storage):
     def list_dialogues(self, created_by=None):
         out = [d for d in self._read_all("dialogues")
                if created_by is None or d["created_by"] == created_by]
-        return sorted(out, key=lambda d: d["created_at"], reverse=True)
+        # id as tie-breaker: a stable order matters, because the sidebar
+        # radio remembers its selection by position.
+        return sorted(out, key=lambda d: (d["created_at"], d["id"]), reverse=True)
 
     def update_dialogue(self, dialogue_id, **fields):
         rec = self.get_dialogue(dialogue_id)
@@ -223,6 +228,15 @@ class JsonStorage(Storage):
             raise KeyError(dialogue_id)
         rec.update(fields)
         return self._write("dialogues", rec)
+
+    def delete_dialogue(self, dialogue_id):
+        import shutil
+        shutil.rmtree(os.path.join(self.root, "turns", dialogue_id), ignore_errors=True)
+        try:
+            os.remove(self._path("dialogues", dialogue_id))
+            return True
+        except FileNotFoundError:
+            return False
 
     # -- turns --
     def _turn_dir(self, dialogue_id):
@@ -233,7 +247,11 @@ class JsonStorage(Storage):
     def append_turn(self, dialogue_id, speaker, body, addressee=None, author_id=None,
                     model=None, context=None):
         d = self._turn_dir(dialogue_id)
-        seq = len([f for f in os.listdir(d) if f.endswith(".json")])
+        # max+1, not a count: a deleted turn would otherwise let the next
+        # one reuse a seq that still exists.
+        seqs = [int(f.split("-", 1)[0]) for f in os.listdir(d)
+                if f.endswith(".json") and f.split("-", 1)[0].isdigit()]
+        seq = max(seqs) + 1 if seqs else 0
         rec = {
             "id": new_id(),
             "dialogue_id": dialogue_id,
@@ -264,6 +282,14 @@ class JsonStorage(Storage):
             except (json.JSONDecodeError, OSError):
                 continue
         return sorted(out, key=lambda t: t["seq"])
+
+    def delete_turn(self, dialogue_id, turn_id):
+        d = self._turn_dir(dialogue_id)
+        for fn in os.listdir(d):
+            if fn.endswith(f"-{turn_id}.json"):
+                os.remove(os.path.join(d, fn))
+                return True
+        return False
 
     # -- rules --
     def save_rule(self, rule, created_by, rule_id=None):
@@ -359,6 +385,7 @@ UPGRADE_SQL = """
 ALTER TABLE turns ADD COLUMN IF NOT EXISTS model TEXT;
 ALTER TABLE turns ADD COLUMN IF NOT EXISTS context JSONB;
 ALTER TABLE dialogues ADD COLUMN IF NOT EXISTS settings JSONB;
+ALTER TABLE dialogues ADD COLUMN IF NOT EXISTS archived BOOLEAN NOT NULL DEFAULT FALSE;
 CREATE TABLE IF NOT EXISTS rules (
     id              UUID PRIMARY KEY,
     name            TEXT NOT NULL,
@@ -518,16 +545,24 @@ class PostgresStorage(Storage):
     def list_dialogues(self, created_by=None):
         with self._conn() as c, c.cursor() as cur:
             if created_by is None:
-                cur.execute("SELECT * FROM dialogues ORDER BY created_at DESC")
+                cur.execute("SELECT * FROM dialogues ORDER BY created_at DESC, id DESC")
             else:
                 cur.execute("SELECT * FROM dialogues WHERE created_by = %s "
-                            "ORDER BY created_at DESC", (created_by,))
+                            "ORDER BY created_at DESC, id DESC", (created_by,))
             return [self._clean(r) for r in cur.fetchall()]
+
+    def delete_dialogue(self, dialogue_id):
+        # turns go with it: ON DELETE CASCADE
+        with self._conn() as c, c.cursor() as cur:
+            cur.execute("DELETE FROM dialogues WHERE id = %s", (dialogue_id,))
+            deleted = cur.rowcount > 0
+            c.commit()
+        return deleted
 
     def update_dialogue(self, dialogue_id, **fields):
         from psycopg.types.json import Jsonb
         allowed = {"title", "question", "agents", "sweep", "selection", "reference",
-                   "settings"}
+                   "settings", "archived"}
         sets, vals = [], []
         for k, v in fields.items():
             if k not in allowed:
@@ -585,6 +620,14 @@ class PostgresStorage(Storage):
             cur.execute("SELECT * FROM turns WHERE dialogue_id = %s ORDER BY seq",
                         (dialogue_id,))
             return [self._clean(r) for r in cur.fetchall()]
+
+    def delete_turn(self, dialogue_id, turn_id):
+        with self._conn() as c, c.cursor() as cur:
+            cur.execute("DELETE FROM turns WHERE id = %s AND dialogue_id = %s",
+                        (turn_id, dialogue_id))
+            deleted = cur.rowcount > 0
+            c.commit()
+        return deleted
 
     # -- rules --
     def save_rule(self, rule, created_by, rule_id=None):

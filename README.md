@@ -49,6 +49,32 @@ Choose how many participants. Each slot is one of:
 Then assign a model to every participant. With no generated slots, the sweep
 is skipped.
 
+## Asking, and answering blind
+
+- **Everyone**: in *Speaking to*, asks every perspective participant at once.
+  Each answers from the dialogue as it stood when you sent, without seeing the
+  others' replies to that message. Replies are added in roster order.
+- **Answer without seeing the dialogue**: the participant gets the question and
+  your message, not the earlier transcript (the *blind frame*, editable in
+  *Frame, rules and length*). Its reply still joins the transcript. Together
+  with *Everyone*, this gives an independent first round.
+- If a reply fails, the provider's full error is shown. If every addressed
+  participant fails, your message is taken back out of the transcript and left
+  in the box to retry. Rate-limit errors are retried once after a short pause.
+
+## Managing dialogues
+
+*Manage dialogues* in the sidebar lists every dialogue with an overview
+(turns, speakers, models, rules, cut-off/search/blind turns). From there:
+open, archive (hidden from the sidebar, nothing deleted; unarchive any time),
+download, or delete. Each dialogue page also has *Download, or remove turns*:
+a Markdown transcript, a full JSON export, and removal of failed or duplicate
+turns.
+
+Model names are hidden from participants by default: a model as itself is
+named Participant_A, _B… unless you tick *Let participants see which model each
+one is* when starting the dialogue.
+
 ## Reasoning and web search
 
 **Reasoning** is set per participant (when you assign models, or later under

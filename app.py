@@ -342,6 +342,8 @@ def render_transcript(turns, agents):
                 tags = [engine.model_label(t["model"])]
                 if ctx0.get("reasoning"):
                     tags.append(f"reasoning: {ctx0['reasoning']}")
+                if ctx0.get("blind"):
+                    tags.append("without seeing the dialogue")
                 if ctx0.get("search"):
                     tags.append(f"web search: {len(ctx0.get('sources') or [])} source(s)")
                 st.caption(" · ".join(tags))
@@ -777,11 +779,12 @@ def _final_step(db, participant, question, slots, slate, library, sweep=None, ch
                    f"generated slot(s); all of the slate is used.")
 
     has_default = any(sl["kind"] == SLOT_DEFAULT for sl in slots)
-    anonymous = has_default and st.checkbox(
-        "Hide which model is which from the participants",
-        help="Participants that are a model as themselves get neutral names "
-             "(Participant_A, _B…) instead of their model's name. You still "
-             "see the model on every turn.")
+    show_names = has_default and st.checkbox(
+        "Let participants see which model each one is",
+        help="Off: participants that are a model as themselves get neutral names "
+             "(Participant_A, _B…). On: they're named after their model. You "
+             "see the model on every turn either way.")
+    anonymous = not show_names
 
     # (slot letter, base agent or None for a model-as-itself, label)
     rows = []
@@ -855,7 +858,7 @@ def _final_step(db, participant, question, slots, slate, library, sweep=None, ch
             selection=({k: choice[k] for k in ("rationale", "tensions", "near_misses")}
                        if choice else None),
             reference=st.session_state.get("reference"),
-            settings=engine.default_settings(),
+            settings=dict(engine.default_settings(), show_model_names=bool(show_names)),
         )
         for k in ("sweep", "choice", "slate", "reference", "q_proposal"):
             st.session_state[k] = None
@@ -863,12 +866,34 @@ def _final_step(db, participant, question, slots, slate, library, sweep=None, ch
         st.session_state["q_history"] = []
         st.session_state["_picked_slate"] = None
         st.query_params["d"] = d["id"]
+        st.session_state["_goto"] = d["id"]
         st.rerun()
 
 
 # ---------------------------------------------------------------------------
 # PAGE: DIALOGUE
 # ---------------------------------------------------------------------------
+
+EVERYONE_LABEL = "Everyone"
+
+
+def _run_target(target, d, agents, turns, humans, dm, settings, ref_text,
+                blind=False, search=False):
+    """One reply from one participant. Returns (text, context)."""
+    model = target.get("model") or dm
+    if target["kind"] == "utility" and target["name"] == engine.DEFAULT_MODERATOR_NAME:
+        return engine.run_observer_turn(target, d["question"], turns, humans=humans,
+                                        agents=agents, model=model, settings=settings,
+                                        reasoning=target.get("reasoning"))
+    if target["kind"] == "utility" and target["name"] == engine.DEFAULT_SUMMARIZER_NAME:
+        return engine.run_summarizer_turn(target, d["question"], turns, humans=humans,
+                                          agents=agents, model=model, settings=settings,
+                                          reasoning=target.get("reasoning"))
+    return engine.run_agent_turn(target, agents, d["question"], turns, humans=humans,
+                                 model=model, settings=settings, reference_material=ref_text,
+                                 reasoning=target.get("reasoning"), search=search,
+                                 blind=blind)
+
 
 def page_dialogue(db, dialogue_id, speaker_name, participant_id=None, can_share=False):
     d = db.get_dialogue(dialogue_id)
@@ -924,6 +949,7 @@ def page_dialogue(db, dialogue_id, speaker_name, participant_id=None, can_share=
 
     if can_share:
         render_setup(db, d, participant_id)
+        render_export_and_cleanup(db, d, turns)
 
     if can_share and not personal_mode():
         with st.expander("Invite someone"):
@@ -949,17 +975,33 @@ def page_dialogue(db, dialogue_id, speaker_name, participant_id=None, can_share=
 
     # --- compose ---
     st.divider()
-    addressable = [a["name"] for a in agents] + [h for h in humans if h != speaker_name]
+    perspectives = [a["name"] for a in agents if a["kind"] == "perspective"]
+    addressable = ([EVERYONE_LABEL] if len(perspectives) > 1 else []) + \
+        [a["name"] for a in agents] + [h for h in humans if h != speaker_name]
     c1, c2 = st.columns([1, 3])
-    addressee = c1.selectbox("Speaking to", addressable, key=_gkey("addressee"))
-    body = c2.text_area("Your turn", key=_gkey("compose"), height=120,
+    addressee = c1.selectbox(
+        "Speaking to", addressable, key=_gkey("addressee"),
+        help="“Everyone” asks every perspective participant at once. Each answers "
+             "from the dialogue as it stood when you sent, without seeing the "
+             "others' replies to this message.")
+    body = c2.text_area("Your turn", value=st.session_state.pop("_compose_restore", ""),
+                        key=_gkey("compose"), height=120,
                         placeholder="Ask, push back, add your own view, redirect…")
 
+    everyone = addressee == EVERYONE_LABEL
     target_preview = engine.find_agent(agents, addressee)
-    can_search = bool(target_preview) and target_preview["kind"] == "perspective"
-    search = st.checkbox(
+    is_perspective = everyone or (bool(target_preview)
+                                  and target_preview["kind"] == "perspective")
+    c1, c2 = st.columns(2)
+    blind = c1.checkbox(
+        "Answer without seeing the dialogue", key=_gkey("blind"),
+        disabled=not is_perspective,
+        help="They see the question and your message, not the earlier "
+             "transcript. Their reply still joins the transcript for later "
+             "turns. Off again after you send.")
+    search = c2.checkbox(
         "Let them search the web this turn", key=_gkey("search"),
-        disabled=not can_search,
+        disabled=not is_perspective,
         help="Gives this one reply its provider's own web search tool; the model "
              "decides whether to use it. Off again after you send. Not available "
              "for the Observer or Summarizer, or for DeepSeek.")
@@ -968,48 +1010,71 @@ def page_dialogue(db, dialogue_id, speaker_name, participant_id=None, can_share=
 
     if c1.button("Send", type="primary", disabled=not body.strip()):
         # Append the human's turn FIRST, then invoke -- never both feed the
-        # same text to the agent (see engine.ask_agent).
-        db.append_turn(dialogue_id, speaker_name, body.strip(),
-                       addressee=addressee, author_id=participant_id)
+        # same text to the agent. If every call fails, the turn is taken
+        # back out and the text returned to the box, so a retry doesn't
+        # leave duplicates in the transcript.
+        human_turn = db.append_turn(dialogue_id, speaker_name, body.strip(),
+                                    addressee=addressee, author_id=participant_id)
+        if everyone:
+            targets = [a for a in agents if a["kind"] == "perspective"]
+        else:
+            t0 = engine.find_agent(agents, addressee)
+            targets = [t0] if t0 else []   # a human addressee invokes nothing
 
-        target = engine.find_agent(agents, addressee)
-        # A turn addressed to another human invokes nothing. This is the
-        # append/invoke split that makes multiple participants work.
-        if target is not None:
+        if targets:
             dm = dialogue_model()
-            all_turns = [engine.make_turn(t["speaker"], t["body"], t.get("addressee"))
-                         for t in db.list_turns(dialogue_id)]
-            try:
-                settings = d.get("settings") or engine.default_settings()
-                if target["kind"] == "utility" and target["name"] == engine.DEFAULT_MODERATOR_NAME:
-                    with st.spinner(f"{target['name']} is reading the exchange…"):
-                        reply, ctx = engine.run_observer_turn(
-                            target, d["question"], all_turns, humans=humans,
-                            agents=agents, model=target.get("model") or dm,
-                            settings=settings, reasoning=target.get("reasoning"))
-                elif target["kind"] == "utility" and target["name"] == engine.DEFAULT_SUMMARIZER_NAME:
-                    with st.spinner("Summarizing…"):
-                        reply, ctx = engine.run_summarizer_turn(
-                            target, d["question"], all_turns, humans=humans,
-                            agents=agents, model=target.get("model") or dm,
-                            settings=settings, reasoning=target.get("reasoning"))
+            settings = d.get("settings") or engine.default_settings()
+            snapshot = [engine.make_turn(t["speaker"], t["body"], t.get("addressee"))
+                        for t in db.list_turns(dialogue_id)]
+            ref_text = (d.get("reference") or {}).get("text")
+
+            def run(target):
+                return _run_target(target, d, agents, snapshot, humans, dm, settings,
+                                   ref_text, blind=blind and target["kind"] == "perspective",
+                                   search=search and target["kind"] == "perspective")
+
+            label = (f"Asking {len(targets)} participants…" if len(targets) > 1
+                     else f"{targets[0]['name']} is {'searching and ' if search else ''}"
+                          f"thinking…")
+            results = {}
+            with st.spinner(label):
+                if len(targets) == 1:
+                    try:
+                        results[targets[0]["name"]] = run(targets[0])
+                    except Exception as e:
+                        results[targets[0]["name"]] = e
                 else:
-                    with st.spinner(f"{target['name']} is "
-                                    f"{'searching and ' if search else ''}thinking…"):
-                        reply, ctx = engine.run_agent_turn(
-                            target, agents, d["question"], all_turns, humans=humans,
-                            model=target.get("model") or dm, settings=settings,
-                            reference_material=(d.get("reference") or {}).get("text"),
-                            reasoning=target.get("reasoning"), search=search)
-                db.append_turn(dialogue_id, target["name"], reply,
-                               model=ctx["model"], context=ctx)
-            except Exception as e:
-                # Must survive the rerun below, or the user sees nothing at
-                # all -- st.error() written here is discarded on rerun.
-                st.session_state["turn_error"] = f"{target['name']} failed to respond: {e}"
+                    from concurrent.futures import ThreadPoolExecutor
+                    with ThreadPoolExecutor(max_workers=len(targets)) as pool:
+                        futs = {t["name"]: pool.submit(run, t) for t in targets}
+                    for name, f in futs.items():
+                        try:
+                            results[name] = f.result()
+                        except Exception as e:
+                            results[name] = e
+
+            errors, ok = [], 0
+            for t in targets:   # roster order, whatever order they finished in
+                r = results[t["name"]]
+                if isinstance(r, Exception):
+                    errors.append(f"**{t['name']}** failed to respond:\n\n"
+                                  f"{engine.describe_error(r)}")
+                else:
+                    reply, ctx = r
+                    db.append_turn(dialogue_id, t["name"], reply,
+                                   model=ctx["model"], context=ctx)
+                    ok += 1
+            if not ok:
+                db.delete_turn(dialogue_id, human_turn["id"])
+                st.session_state["_compose_restore"] = body
+                errors.append("Your message was taken back out of the transcript "
+                              "and is still in the box, so you can retry.")
+            if errors:
+                st.session_state["turn_error"] = "\n\n---\n\n".join(errors)
 
         _bump("compose")
         _bump("search")
+        _bump("blind")
         st.rerun()
 
     if c2.button("Refresh"):
@@ -1030,7 +1095,7 @@ def page_dialogue(db, dialogue_id, speaker_name, participant_id=None, can_share=
                 db.append_turn(dialogue_id, engine.DEFAULT_SUMMARIZER_NAME, summary,
                                model=ctx["model"], context=ctx)
             except Exception as e:
-                st.session_state["turn_error"] = f"Summarizer failed: {e}"
+                st.session_state["turn_error"] = f"Summarizer failed:\n\n{engine.describe_error(e)}"
         st.rerun()
 
     # --- per-agent models ---
@@ -1071,7 +1136,7 @@ def page_dialogue(db, dialogue_id, speaker_name, participant_id=None, can_share=
                                            current=dialogue_model(), allow_inherit=False)
             if c2.button("Add", key=f"addmodel_btn_{dialogue_id}"):
                 taken = {a["name"] for a in agents}
-                anon = any(a["name"].startswith("Participant_") for a in agents)
+                anon = not (d.get("settings") or {}).get("show_model_names", False)
                 if anon:
                     i = 0
                     while f"Participant_{chr(65 + i)}" in taken:
@@ -1202,6 +1267,113 @@ def page_dialogue(db, dialogue_id, speaker_name, participant_id=None, can_share=
                 st.markdown("*Nobody has addressed anybody by name or quotation yet.*")
 
 
+
+def _slug(title):
+    import re as _r
+    return _r.sub(r"[^A-Za-z0-9]+", "-", title).strip("-")[:60] or "dialogue"
+
+
+def download_buttons(d, turns, key):
+    c1, c2 = st.columns(2)
+    c1.download_button("Download transcript (Markdown)", engine.dialogue_markdown(d, turns),
+                       file_name=f"{_slug(d['title'])}.md", mime="text/markdown",
+                       key=f"dl_md_{key}")
+    c2.download_button("Download everything (JSON)", engine.dialogue_json(d, turns),
+                       file_name=f"{_slug(d['title'])}.json", mime="application/json",
+                       key=f"dl_json_{key}",
+                       help="The dialogue record, every turn, and what each "
+                            "participant was sent.")
+
+
+def _turn_label(t):
+    head = t["speaker"] + (f" → {t['addressee']}" if t.get("addressee") else "")
+    text = " ".join(t["body"].split())
+    return f"#{t['seq']} {head}: {text[:70]}{'…' if len(text) > 70 else ''}"
+
+
+def render_export_and_cleanup(db, d, turns):
+    with st.expander("Download, or remove turns"):
+        download_buttons(d, turns, d["id"])
+        if not turns:
+            return
+        st.markdown("**Remove turns**")
+        st.caption("For failed or duplicate turns. Removed turns are gone for good, "
+                   "and later participants won't see them.")
+        g = _gkey(f"rm_{d['id']}")
+        by_id = {t["id"]: t for t in turns}
+        pick = st.multiselect("Turns to remove", list(by_id),
+                              format_func=lambda i: _turn_label(by_id[i]), key=f"{g}_pick")
+        sure = st.checkbox("Yes, remove them", key=f"{g}_sure", disabled=not pick)
+        if st.button("Remove", disabled=not (pick and sure), key=f"{g}_go"):
+            for tid in pick:
+                db.delete_turn(d["id"], tid)
+            _bump(f"rm_{d['id']}")
+            st.rerun()
+
+
+# ---------------------------------------------------------------------------
+# PAGE: MANAGE DIALOGUES
+# ---------------------------------------------------------------------------
+
+def page_manage(db, participant):
+    st.subheader("Manage dialogues")
+    dialogues = db.list_dialogues(created_by=participant["id"])
+    if not dialogues:
+        st.info("No dialogues yet.")
+        return
+    show_archived = st.toggle("Show archived", value=True)
+    active = [d for d in dialogues if not d.get("archived")]
+    archived = [d for d in dialogues if d.get("archived")]
+    st.caption(f"{len(active)} active · {len(archived)} archived")
+
+    def section(items, label):
+        if not items:
+            return
+        st.markdown(f"**{label}**")
+        for d in items:
+            turns = db.list_turns(d["id"])
+            ov = engine.dialogue_overview(d, turns)
+            title = d["title"] + ("  · archived" if d.get("archived") else "")
+            with st.expander(f"{title} — {ov['turns']} turns"
+                             + (f", last {ov['last_activity']}" if ov["last_activity"] else "")):
+                st.caption(d["question"][:400])
+                st.markdown(
+                    f"- Created {ov['created']}\n"
+                    f"- Turns: {ov['turns']} ({ov['agent_turns']} from participants)\n"
+                    f"- By speaker: " + (", ".join(f"{k} {v}" for k, v in ov["per_speaker"].items())
+                                         or "none") + "\n"
+                    f"- Models used: " + (", ".join(engine.model_label(m) for m in ov["models"])
+                                          or "none yet") + "\n"
+                    f"- Rules on: " + (", ".join(ov["rules_on"]) or "none (bare)") + "\n"
+                    f"- Length limit: {ov['max_tokens'] or 'none'}\n"
+                    f"- Cut off: {ov['cut_off']} · searched: {ov['searched']} · "
+                    f"without seeing the dialogue: {ov['blind']}")
+                c1, c2, c3 = st.columns(3)
+                if c1.button("Open", key=f"open_{d['id']}"):
+                    st.session_state["_goto"] = d["id"]
+                    st.query_params["d"] = d["id"]
+                    st.rerun()
+                if d.get("archived"):
+                    if c2.button("Unarchive", key=f"unarch_{d['id']}"):
+                        db.update_dialogue(d["id"], archived=False)
+                        st.rerun()
+                elif c2.button("Archive", key=f"arch_{d['id']}",
+                               help="Hides it from the sidebar. Nothing is deleted."):
+                    db.update_dialogue(d["id"], archived=True)
+                    st.rerun()
+                download_buttons(d, turns, f"m_{d['id']}")
+                sure = c3.checkbox("Confirm delete", key=f"delsure_{d['id']}")
+                if c3.button("Delete", key=f"del_{d['id']}", disabled=not sure):
+                    db.delete_dialogue(d["id"])
+                    if _qp("d") == d["id"]:
+                        del st.query_params["d"]
+                    st.rerun()
+
+    section(active, "Active")
+    if show_archived:
+        section(archived, "Archived")
+
+
 # ---------------------------------------------------------------------------
 # DIALOGUE SETUP: FRAME, RULES, OBSERVER AND SUMMARIZER INSTRUCTIONS
 # ---------------------------------------------------------------------------
@@ -1229,6 +1401,14 @@ def render_setup(db, d, participant_id):
             help="{question} and {transcript} are filled in. Rules and the frame "
                  "can also use {name} (the participant receiving it), "
                  "{participants} (everyone else present) and {date} (today).")
+
+        blind_frame = st.text_area(
+            "Frame when answering without seeing the dialogue",
+            settings.get("blind_frame") or engine.DEFAULT_BLIND_FRAME, height=150,
+            key=f"{g}_bframe",
+            help="Used instead of the frame above on a turn marked “Answer without "
+                 "seeing the dialogue”. Here {transcript} is only the message "
+                 "addressed to them.")
 
         scopes = [engine.EVERYONE] + [a["name"] for a in agents]
         edited = []
@@ -1272,8 +1452,9 @@ def render_setup(db, d, participant_id):
                      "maximum."))
 
         def save(new_rules):
-            db.update_dialogue(did, settings={"frame": frame, "rules": new_rules,
-                                              "max_tokens": max_tok})
+            db.update_dialogue(did, settings=dict(settings, frame=frame,
+                                                  blind_frame=blind_frame,
+                                                  rules=new_rules, max_tokens=max_tok))
             _bump(f"setup_{did}")
             st.rerun()
 
@@ -1487,25 +1668,43 @@ def main():
                 st.caption("Top-level secret keys currently visible: "
                            + (", ".join(f"`{k}`" for k in keys) if keys else "*none*"))
         dialogues = db.list_dialogues(created_by=participant["id"])
-        options = ["＋ New dialogue"] + [d["title"] for d in dialogues] + ["Library"]
-        current = 0
-        if dialogue_id:
-            for i, d in enumerate(dialogues):
-                if d["id"] == dialogue_id:
-                    current = i + 1
-        choice = st.radio("Go to", options, index=current, label_visibility="collapsed")
+        by_id = {d["id"]: d for d in dialogues}
+        shown = [d["id"] for d in dialogues if not d.get("archived")]
+        if dialogue_id in by_id and dialogue_id not in shown:
+            shown.append(dialogue_id)   # an archived one you opened stays reachable
+        options = ["__new__"] + shown + ["__library__", "__manage__"]
+        names = {"__new__": "＋ New dialogue", "__library__": "Library",
+                 "__manage__": "Manage dialogues"}
+        # Labels must be unique: Streamlit matches a radio's selection by its
+        # label, so two dialogues with the same title would collapse into one.
+        seen = {}
+        for o in shown:
+            dd = by_id[o]
+            label = dd["title"] + (" · archived" if dd.get("archived") else "")
+            seen[label] = seen.get(label, 0) + 1
+            names[o] = label if seen[label] == 1 else f"{label} ({seen[label]})"
 
-    if choice == "＋ New dialogue":
+        goto = st.session_state.pop("_goto", None)
+        if goto in options:
+            st.session_state["nav"] = goto
+        elif st.session_state.get("nav") not in options:
+            st.session_state["nav"] = dialogue_id if dialogue_id in options else "__new__"
+        choice = st.radio(
+            "Go to", options, key="nav", label_visibility="collapsed",
+            format_func=lambda o: names[o])
+
+    if choice == "__new__":
         if dialogue_id:
             del st.query_params["d"]
         page_new_dialogue(db, participant)
-    elif choice == "Library":
+    elif choice == "__library__":
         page_library(db, participant)
+    elif choice == "__manage__":
+        page_manage(db, participant)
     else:
-        chosen = next(d for d in dialogues if d["title"] == choice)
-        if _qp("d") != chosen["id"]:
-            st.query_params["d"] = chosen["id"]
-        page_dialogue(db, chosen["id"], participant["display_name"],
+        if _qp("d") != choice:
+            st.query_params["d"] = choice
+        page_dialogue(db, choice, participant["display_name"],
                       participant_id=participant["id"], can_share=True)
 
 

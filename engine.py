@@ -111,6 +111,11 @@ REASONING_MIN_TOKENS = 16000
 # to a model's real ceiling if it is smaller.
 ANTHROPIC_NO_LIMIT = 64000
 
+# DeepSeek defaults to a low output ceiling when none is sent, so "no
+# limit" asks for a large one; a model that rejects it is retried at the
+# ceiling its error names (or 8K, the old chat-model limit).
+DEEPSEEK_NO_LIMIT = 65536
+
 
 def split_model(model):
     """'openai:gpt-5' -> ('openai', 'gpt-5'); a bare id is Anthropic."""
@@ -241,6 +246,56 @@ def call_model_full(model, system_prompt, user_message, max_tokens=DEFAULT_TURN_
     """
     if reasoning is not None and reasoning not in REASONING_LEVELS:
         raise ValueError(f"reasoning must be one of {REASONING_LEVELS}, got {reasoning!r}")
+    try:
+        return _call_once(model, system_prompt, user_message, max_tokens, effort,
+                          reasoning, search)
+    except Exception as err:
+        if not is_rate_limit(err):
+            raise
+        # One retry after a pause: per-minute limits often clear by then.
+        import time
+        time.sleep(RATE_LIMIT_RETRY_SECONDS)
+        return _call_once(model, system_prompt, user_message, max_tokens, effort,
+                          reasoning, search)
+
+
+RATE_LIMIT_RETRY_SECONDS = 15
+
+
+def is_rate_limit(err):
+    status = getattr(err, "status_code", None) or getattr(err, "code", None)
+    msg = str(err)
+    return status == 429 or "429" in msg[:40] or "RESOURCE_EXHAUSTED" in msg
+
+
+def describe_error(err):
+    """The provider's own explanation, not just the status line. SDK errors
+    often stringify to "Error code: 429" while the body says which quota
+    ran out -- the part that tells you what to fix."""
+    msg = str(err)
+    body = getattr(err, "body", None)
+    if body is None:
+        resp = getattr(err, "response", None)
+        try:
+            body = resp.text if resp is not None else None
+        except Exception:
+            body = None
+    if body:
+        if not isinstance(body, str):
+            try:
+                body = json.dumps(body, indent=1)
+            except Exception:
+                body = str(body)
+        if body.strip() and body.strip() not in msg:
+            msg = f"{msg}\n\n{body.strip()[:2000]}"
+    if is_rate_limit(err):
+        msg += ("\n\nThis is a rate or quota limit at the provider (retried once "
+                "already). Check the key's tier and per-model limits, or wait and "
+                "try again.")
+    return msg
+
+
+def _call_once(model, system_prompt, user_message, max_tokens, effort, reasoning, search):
     provider, model_id = split_model(model)
     if provider == "anthropic":
         return _call_anthropic(model_id, system_prompt, user_message, max_tokens, effort,
@@ -487,10 +542,9 @@ def _call_openai_compatible(provider, model, system_prompt, user_message, max_to
     # DeepSeek's chat model caps output at 8K and rejects a larger request,
     # and it doesn't reason, so it needs no headroom. Its reasoner does.
     if max_tokens is None:
-        budget = (None if provider != "deepseek"
-                  else 8192 if "reasoner" not in model else 64000)
-    elif provider == "deepseek" and "reasoner" not in model:
-        budget = min(max_tokens, 8192)
+        budget = None if provider != "deepseek" else DEEPSEEK_NO_LIMIT
+    elif provider == "deepseek":
+        budget = max_tokens
     else:
         budget = max(max_tokens, REASONING_MIN_TOKENS)
 
@@ -509,14 +563,25 @@ def _call_openai_compatible(provider, model, system_prompt, user_message, max_to
         else:
             kwargs["reasoning_effort"] = reasoning
 
-    try:
-        response = client.chat.completions.create(**kwargs)
-    except Exception as err:
-        if "reasoning_effort" in kwargs and "reason" in str(err).lower():
-            kwargs.pop("reasoning_effort")
-            notes.append(f"{model} doesn't take a reasoning setting; used its default.")
+    response = None
+    for _ in range(4):
+        try:
             response = client.chat.completions.create(**kwargs)
-        else:
+            break
+        except Exception as err:
+            msg = str(err)
+            if "reasoning_effort" in kwargs and "reason" in msg.lower():
+                kwargs.pop("reasoning_effort")
+                notes.append(f"{model} doesn't take a reasoning setting; used its default.")
+                continue
+            # A ceiling this model won't accept: use the one the error names,
+            # else fall back to the old 8K chat limit.
+            if provider == "deepseek" and "max_tokens" in msg and kwargs.get("max_tokens"):
+                nums = [int(n) for n in re.findall(r"\b(\d{4,6})\b", msg)
+                        if int(n) < kwargs["max_tokens"]]
+                kwargs["max_tokens"] = max(nums) if nums else 8192
+                budget = kwargs["max_tokens"]
+                continue
             raise
 
     choice = response.choices[0]
@@ -2330,13 +2395,26 @@ Here is how the conversation has developed so far:
 
 Respond to the latest message."""
 
+# Used instead of DEFAULT_FRAME when a participant answers without seeing
+# the dialogue: {transcript} is then only the message addressed to it.
+DEFAULT_BLIND_FRAME = """This is the question that was asked:
+
+{question}
+
+This message is addressed to you:
+
+{transcript}
+
+Respond to it."""
+
 RULE_POSITIONS = {"system": "System prompt", "end": "End of the message"}
 EVERYONE = "*"
 
 
 def default_settings():
     # max_tokens None = no limit of ours; an int = a hard ceiling per reply.
-    return {"frame": DEFAULT_FRAME, "rules": [], "max_tokens": None}
+    return {"frame": DEFAULT_FRAME, "blind_frame": DEFAULT_BLIND_FRAME, "rules": [],
+            "max_tokens": None, "show_model_names": False}
 
 
 def settings_max_tokens(settings):
@@ -2375,7 +2453,7 @@ def _slot_values(agent, agents, question, humans):
 
 
 def build_turn_context(agent, agents, question, turns, humans=(), settings=None,
-                       reference_material=None):
+                       reference_material=None, blind=False):
     """Exactly what a perspective participant will be sent, as a dict:
     {"system", "user", "rules"}. Stored on the turn so the app can show
     what each participant saw."""
@@ -2392,12 +2470,18 @@ def build_turn_context(agent, agents, question, turns, humans=(), settings=None,
         parts.append("Documents provided for this dialogue:\n\n" + reference_material.strip())
     system = "\n\n".join(p.strip() for p in parts if p and p.strip())
 
-    transcript = render_transcript(turns) or "(Nothing has been said yet.)"
-    user = _fill(settings.get("frame") or DEFAULT_FRAME, transcript=transcript, **vals)
+    if blind:
+        # Only the message addressed to it: the last turn in the record.
+        transcript = render_turn(turns[-1]) if turns else "(Nothing has been said yet.)"
+        frame = settings.get("blind_frame") or DEFAULT_BLIND_FRAME
+    else:
+        transcript = render_transcript(turns) or "(Nothing has been said yet.)"
+        frame = settings.get("frame") or DEFAULT_FRAME
+    user = _fill(frame, transcript=transcript, **vals)
     if end_rules:
         user += "\n\n" + "\n\n".join(_fill(r["text"], **vals).strip() for r in end_rules)
 
-    return {"system": system, "user": user,
+    return {"system": system, "user": user, "blind": blind,
             "rules": [r["name"] for r in sys_rules + end_rules]}
 
 
@@ -2415,11 +2499,12 @@ def _with_utility_rules(agent, agents, question, humans, settings, system, user)
 
 def run_agent_turn(agent, agents, question, turns, humans=(), model=DEFAULT_SESSION_MODEL,
                    settings=None, reference_material=None,
-                   effort=None, reasoning=None, search=False):
+                   effort=None, reasoning=None, search=False, blind=False):
     """A perspective participant's turn under the frame and rules. Returns
     (text, context). `turns` must already contain the turn addressed to it."""
     ctx = build_turn_context(agent, agents, question, turns, humans=humans,
-                             settings=settings, reference_material=reference_material)
+                             settings=settings, reference_material=reference_material,
+                             blind=blind)
     r = call_model_full(model, ctx["system"], ctx["user"],
                         max_tokens=settings_max_tokens(settings), effort=effort,
                         reasoning=reasoning, search=search)
@@ -2469,3 +2554,91 @@ def run_summarizer_turn(summarizer, question, turns, humans=(), agents=None,
                        "max_tokens": settings_max_tokens(settings),
                        "truncated": r["truncated"], "reasoning": reasoning,
                        "notes": r["notes"]}
+
+
+# ---------------------------------------------------------------------------
+# OVERVIEW AND EXPORT
+# ---------------------------------------------------------------------------
+
+def dialogue_overview(d, turns):
+    agent_names = {a["name"] for a in d.get("agents", [])}
+    per = {}
+    models = set()
+    cut = searched = blind = 0
+    for t in turns:
+        per[t["speaker"]] = per.get(t["speaker"], 0) + 1
+        ctx = t.get("context") or {}
+        if t.get("model"):
+            models.add(t["model"])
+        cut += bool(ctx.get("truncated"))
+        searched += bool(ctx.get("search"))
+        blind += bool(ctx.get("blind"))
+    settings = d.get("settings") or {}
+    return {
+        "created": (d.get("created_at") or "")[:16].replace("T", " "),
+        "last_activity": ((turns[-1].get("created_at") or "")[:16].replace("T", " ")
+                          if turns else ""),
+        "turns": len(turns),
+        "agent_turns": sum(n for k, n in per.items() if k in agent_names),
+        "per_speaker": per,
+        "models": sorted(models),
+        "rules_on": [r["name"] for r in settings.get("rules") or [] if r.get("on", True)],
+        "max_tokens": settings.get("max_tokens"),
+        "cut_off": cut, "searched": searched, "blind": blind,
+    }
+
+
+def dialogue_markdown(d, turns):
+    ov = dialogue_overview(d, turns)
+    settings = d.get("settings") or {}
+    lines = [f"# {d['title']}", "", f"**Question:** {d['question']}", "",
+             f"Created {ov['created']} · {ov['turns']} turns", "", "## Participants"]
+    for a in d.get("agents", []):
+        bits = []
+        if a.get("model"):
+            bits.append(model_label(a["model"]))
+        if a.get("reasoning"):
+            bits.append(f"reasoning {a['reasoning']}")
+        extra = f" ({', '.join(bits)})" if bits else ""
+        lines.append(f"- **{a['name']}**{extra}: {a.get('description', '')}")
+    lines += ["", "## Frame", "", "```", settings.get("frame") or DEFAULT_FRAME, "```", ""]
+    rules = settings.get("rules") or []
+    if rules:
+        lines.append("## Rules")
+        for r in rules:
+            state = "on" if r.get("on", True) else "off"
+            scope = "everyone" if r.get("scope", EVERYONE) == EVERYONE else r.get("scope")
+            lines.append(f"- **{r['name']}** ({state}; {scope}; {r.get('position', 'system')}): "
+                         f"{r['text']}")
+        lines.append("")
+    lines.append(f"Reply length limit: {ov['max_tokens'] or 'none'}")
+    lines += ["", "## Transcript", ""]
+    for t in turns:
+        head = t["speaker"] + (f" → {t['addressee']}" if t.get("addressee") else "")
+        ctx = t.get("context") or {}
+        tags = []
+        if t.get("model"):
+            tags.append(model_label(t["model"]))
+        if ctx.get("reasoning"):
+            tags.append(f"reasoning {ctx['reasoning']}")
+        if ctx.get("blind"):
+            tags.append("answered without seeing the dialogue")
+        if ctx.get("search"):
+            tags.append("web search")
+        if ctx.get("truncated"):
+            tags.append("CUT OFF at length limit")
+        lines.append(f"### {head}")
+        if tags:
+            lines.append(f"*{' · '.join(tags)}*")
+        lines += ["", t["body"], ""]
+        if ctx.get("sources"):
+            lines.append("Sources:")
+            lines += [f"- [{src.get('title') or src['url']}]({src['url']})"
+                      for src in ctx["sources"]]
+            lines.append("")
+    return "\n".join(lines)
+
+
+def dialogue_json(d, turns):
+    return json.dumps({"dialogue": d, "turns": turns}, indent=2, ensure_ascii=False,
+                      default=str)
